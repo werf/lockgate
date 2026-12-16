@@ -10,8 +10,7 @@ import (
 
 const testLockName = "test-lock"
 
-// hookStore returns a private copy of every value, like a remote store. It
-// runs afterFirstGet once, right after the first GetValue (between the read an
+// hookStore runs afterFirstGet once, right after the first GetValue (between the read an
 // acquirer judges the lease on and its takeover attempt), and beforeFirstPut
 // once, right before the first PutValue (a competing write that makes it fail).
 type hookStore struct {
@@ -25,12 +24,11 @@ func (s *hookStore) GetValue(key string) (*optimistic_locking_store.Value, error
 	if err != nil {
 		return nil, err
 	}
-	cp := *v
 	if hook := s.afterFirstGet; hook != nil {
 		s.afterFirstGet = nil
 		hook()
 	}
-	return &cp, nil
+	return v, nil
 }
 
 func (s *hookStore) PutValue(key string, value *optimistic_locking_store.Value) error {
@@ -142,5 +140,53 @@ func TestAcquire_FailedTakeoverWriteIsNotReported(t *testing.T) {
 	handle, err := waiter.Acquire(testLockName, AcquireOptions{})
 	if !IsErrShouldWait(err) {
 		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+}
+
+// The lease a waiter read as expired is released before the takeover. The
+// waiter must take the free lock instead of failing.
+func TestAcquire_TakesLockReleasedBeforeTakeover(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+	expireLease(t, holder, holderHandle)
+
+	store := &hookStore{inner: inner, afterFirstGet: func() {
+		if err := holder.Release(holderHandle); err != nil {
+			t.Errorf("holder release: %v", err)
+		}
+	}}
+	waiter := NewOptimisticLockingStorageBasedBackend(store)
+
+	mustAcquire(t, waiter, AcquireOptions{})
+}
+
+// A waiter in the acquirer queue reads a live lease that is released before
+// it joins the queue. The waiter must take the free lock instead of failing.
+func TestAcquire_QueuedWaiterTakesLockReleasedAfterRead(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+
+	store := &hookStore{inner: inner, afterFirstGet: func() {
+		if err := holder.Release(holderHandle); err != nil {
+			t.Errorf("holder release: %v", err)
+		}
+	}}
+	waiter := NewOptimisticLockingStorageBasedBackend(store)
+
+	mustAcquire(t, waiter, AcquireOptions{AcquirerId: "waiter"})
+}
+
+// A shared acquirer takes over an expired exclusive lease. Another shared
+// acquirer must join it.
+func TestAcquire_SharedTakeoverCanBeJoined(t *testing.T) {
+	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+	expireLease(t, backend, mustAcquire(t, backend, AcquireOptions{}))
+
+	first := mustAcquire(t, backend, AcquireOptions{Shared: true})
+	second := mustAcquire(t, backend, AcquireOptions{Shared: true})
+	if second.UUID != first.UUID {
+		t.Fatalf("second shared acquirer got lease %s, want %s", second.UUID, first.UUID)
 	}
 }
