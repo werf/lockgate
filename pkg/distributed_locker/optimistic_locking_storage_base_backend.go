@@ -74,7 +74,10 @@ RETRY_ACQUIRE:
 				return oldLease.LockHandle, nil
 			}
 			// Keep acquirer's place in line by updating the expiration date
-			if err := backend.UpdateQueue(oldLease.LockHandle, opts.AcquirerId); err != nil {
+			if err := backend.UpdateQueue(oldLease.LockHandle, opts.AcquirerId); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+				debug("(acquire lock %q) lease changed since read, retry acquire ...", lockName)
+				goto RETRY_ACQUIRE
+			} else if err != nil {
 				return lockgate.LockHandle{}, err
 			}
 
