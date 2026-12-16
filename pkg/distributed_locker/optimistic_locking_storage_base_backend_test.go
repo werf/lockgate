@@ -10,12 +10,14 @@ import (
 
 const testLockName = "test-lock"
 
-// hookStore returns a private copy of every value, like a remote store, and
-// runs afterFirstGet once, right after the first GetValue: between the read
-// an acquirer judges the lease on and its takeover attempt.
+// hookStore returns a private copy of every value, like a remote store. It
+// runs afterFirstGet once, right after the first GetValue (between the read an
+// acquirer judges the lease on and its takeover attempt), and beforeFirstPut
+// once, right before the first PutValue (a competing write that makes it fail).
 type hookStore struct {
-	inner         *optimistic_locking_store.InMemoryStore
-	afterFirstGet func()
+	inner          *optimistic_locking_store.InMemoryStore
+	afterFirstGet  func()
+	beforeFirstPut func()
 }
 
 func (s *hookStore) GetValue(key string) (*optimistic_locking_store.Value, error) {
@@ -32,6 +34,10 @@ func (s *hookStore) GetValue(key string) (*optimistic_locking_store.Value, error
 }
 
 func (s *hookStore) PutValue(key string, value *optimistic_locking_store.Value) error {
+	if hook := s.beforeFirstPut; hook != nil {
+		s.beforeFirstPut = nil
+		hook()
+	}
 	return s.inner.PutValue(key, value)
 }
 
@@ -114,5 +120,27 @@ func TestAcquire_TakeoverUsesRequestedSharedMode(t *testing.T) {
 	handle, err := backend.Acquire(testLockName, AcquireOptions{Shared: true})
 	if !IsErrShouldWait(err) {
 		t.Fatalf("shared acquirer got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+}
+
+// The waiter's takeover write conflicts with another acquirer joining the
+// queue; on retry that acquirer is first in line. The waiter must not report
+// the lease of its failed write as acquired.
+func TestAcquire_FailedTakeoverWriteIsNotReported(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+	expireLease(t, holder, holderHandle)
+
+	store := &hookStore{inner: inner, beforeFirstPut: func() {
+		if err := holder.UpdateQueue(holderHandle, "queued"); err != nil {
+			t.Errorf("queue another acquirer: %v", err)
+		}
+	}}
+	waiter := NewOptimisticLockingStorageBasedBackend(store)
+
+	handle, err := waiter.Acquire(testLockName, AcquireOptions{})
+	if !IsErrShouldWait(err) {
+		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 	}
 }

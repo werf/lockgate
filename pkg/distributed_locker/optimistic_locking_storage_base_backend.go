@@ -111,6 +111,9 @@ func (backend *OptimisticLockingStorageBasedBackend) RenewLease(handle lockgate.
 func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgate.LockHandle, acquirerId string, shared bool) (*LockLeaseRecord, error) {
 	var newLease *LockLeaseRecord
 	err := backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
+		// changeLease retries on a write conflict: forget the lease of a failed attempt.
+		newLease = nil
+
 		// The caller judged expiry on an earlier read: the holder may have renewed the lease since.
 		if !time.Now().After(time.Unix(currentLease.ExpireAtTimestamp, 0)) {
 			return ErrShouldWait
