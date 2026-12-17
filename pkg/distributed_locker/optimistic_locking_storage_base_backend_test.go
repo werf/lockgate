@@ -85,14 +85,15 @@ func mustAcquire(t *testing.T, backend *OptimisticLockingStorageBasedBackend, op
 }
 
 // The holder renews its lease after a waiter has read it as expired but before
-// the waiter takes it over. The waiter must not take the live lease.
+// the waiter takes it over. The waiter must not take the live lease, nor write
+// it (a failing or conflicting write would fail or delay the waiter).
 func TestAcquire_DoesNotTakeOverLeaseRenewedAfterRead(t *testing.T) {
 	inner := optimistic_locking_store.NewInMemoryStore()
 	holder := NewOptimisticLockingStorageBasedBackend(inner)
 	holderHandle := mustAcquire(t, holder, AcquireOptions{})
 	expireLease(t, holder, holderHandle)
 
-	store := &hookStore{inner: inner, afterFirstGet: func() {
+	store := &hookStore{inner: inner, putErr: errors.New("unexpected write"), afterFirstGet: func() {
 		if err := holder.RenewLease(holderHandle); err != nil {
 			t.Errorf("holder renew: %v", err)
 		}
@@ -298,6 +299,10 @@ func TestAcquire_WaitsWhenLeaseKeepsChanging(t *testing.T) {
 			if handle, err := waiter.Acquire(testLockName, tc.opts); !IsErrShouldWait(err) {
 				t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 			}
+			// Two rounds of a read and a re-read in TakeIfOldest or UpdateQueue.
+			if reads != 4 {
+				t.Fatalf("waiter read the lease %d times, want 4", reads)
+			}
 		})
 	}
 }
@@ -308,6 +313,15 @@ func TestAcquire_QueuedWaiterKeepsPlaceWhenLeaseRenewed(t *testing.T) {
 	inner := optimistic_locking_store.NewInMemoryStore()
 	holder := NewOptimisticLockingStorageBasedBackend(inner)
 	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+	// The waiter queued long ago; its entry is about to expire.
+	queuedAt := time.Now().Unix() - 100
+	if err := holder.changeLease(holderHandle, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+		l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: queuedAt, ExpireAtTimestamp: time.Now().Unix() + 1}
+		setLockLeaseIntoStoreValue(l, value)
+		return nil
+	}); err != nil {
+		t.Fatalf("queue waiter: %v", err)
+	}
 	expireLease(t, holder, holderHandle)
 
 	store := &hookStore{inner: inner, afterFirstGet: func() {
@@ -324,8 +338,12 @@ func TestAcquire_QueuedWaiterKeepsPlaceWhenLeaseRenewed(t *testing.T) {
 	if stored.UUID != holderHandle.UUID {
 		t.Fatalf("lease %s taken over, want %s", stored.UUID, holderHandle.UUID)
 	}
-	if _, ok := stored.QueueMembers["waiter"]; !ok {
+	entry, ok := stored.QueueMembers["waiter"]
+	if !ok {
 		t.Fatal("waiter is not in the queue")
+	}
+	if entry.AcquiredAtTimestamp != queuedAt || entry.ExpireAtTimestamp < time.Now().Unix()+DistributedLockLeaseTTLSeconds-1 {
+		t.Fatalf("waiter entry %+v; want queued at %d with a refreshed expiry", entry, queuedAt)
 	}
 }
 
@@ -357,19 +375,25 @@ func TestAcquire_SharedJoinLeavesQueue(t *testing.T) {
 	inner := optimistic_locking_store.NewInMemoryStore()
 	backend := NewOptimisticLockingStorageBasedBackend(inner)
 	lease := mustAcquire(t, backend, AcquireOptions{Shared: true})
-	// The reader queued earlier, while the lock was exclusive.
+	// The reader and a writer queued earlier, while the lock was exclusive.
 	if err := backend.changeLease(lease, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
 		now := time.Now().Unix()
-		l.QueueMembers["reader"] = &QueueMember{AcquirerId: "reader", AcquiredAtTimestamp: now, ExpireAtTimestamp: now + DistributedLockLeaseTTLSeconds}
+		for _, id := range []string{"reader", "writer"} {
+			l.QueueMembers[id] = &QueueMember{AcquirerId: id, AcquiredAtTimestamp: now, ExpireAtTimestamp: now + DistributedLockLeaseTTLSeconds}
+		}
 		setLockLeaseIntoStoreValue(l, value)
 		return nil
 	}); err != nil {
-		t.Fatalf("queue reader: %v", err)
+		t.Fatalf("queue reader and writer: %v", err)
 	}
 
 	mustAcquire(t, backend, AcquireOptions{Shared: true, AcquirerId: "reader"})
-	if _, ok := storedLease(t, inner).QueueMembers["reader"]; ok {
+	queue := storedLease(t, inner).QueueMembers
+	if _, ok := queue["reader"]; ok {
 		t.Fatal("reader joined the lease but stayed in the queue")
+	}
+	if _, ok := queue["writer"]; !ok {
+		t.Fatal("writer left the queue when the reader joined")
 	}
 }
 

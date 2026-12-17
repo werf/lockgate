@@ -131,6 +131,9 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 		// The caller judged expiry on an earlier read: the holder may have renewed the lease since.
 		// Then only keep the acquirer's place in line.
 		live := !time.Now().After(time.Unix(currentLease.ExpireAtTimestamp, 0))
+		if live && acquirerId == "" {
+			return ErrShouldWait
+		}
 
 		nextUp := &QueueMember{}
 		now := time.Now().Unix()
