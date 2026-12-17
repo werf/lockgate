@@ -19,15 +19,18 @@ func (store *InMemoryStore) GetValue(key string) (*Value, error) {
 	store.Mux.Lock()
 	defer store.Mux.Unlock()
 
+	// Return a copy: callers change the value before PutValue.
 	if rec, hasKey := store.Values[key]; hasKey {
-		return rec, nil
+		value := *rec
+		return &value, nil
 	} else {
 		rec := &Value{
 			metadata: &inMemoryRecordMetadata{Version: 1},
 		}
 		store.Values[key] = rec
 
-		return rec, nil
+		value := *rec
+		return &value, nil
 	}
 }
 

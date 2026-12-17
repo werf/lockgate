@@ -18,6 +18,7 @@ type DistributedLocker struct {
 
 type LeaseRenewWorkerDescriptor struct {
 	DoneChan           chan struct{}
+	StoppedChan        chan struct{}
 	SharedLeaseCounter int64
 }
 
@@ -137,11 +138,15 @@ func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts
 
 	if desc, hasKey := l.leaseRenewWorkers[handle.UUID]; !hasKey {
 		desc := &LeaseRenewWorkerDescriptor{
-			DoneChan:           make(chan struct{}, 0),
+			DoneChan:           make(chan struct{}),
+			StoppedChan:        make(chan struct{}),
 			SharedLeaseCounter: 1,
 		}
 		l.leaseRenewWorkers[handle.UUID] = desc
-		go l.leaseRenewWorker(handle, opts, desc.DoneChan)
+		go func() {
+			defer close(desc.StoppedChan)
+			l.leaseRenewWorker(handle, opts, desc.DoneChan)
+		}()
 	} else {
 		desc.SharedLeaseCounter++
 	}
@@ -227,11 +232,11 @@ func (l *DistributedLocker) stopLeaseRenewWorker(handle lockgate.LockHandle) err
 			delete(l.leaseRenewWorkers, handle.UUID)
 			unlockFunc()
 
-			debug("(stopLeaseRenewWorker %q %q) before DoneChan signal", handle.LockName, handle.UUID)
-			desc.DoneChan <- struct{}{}
-			debug("(stopLeaseRenewWorker %q %q) after DoneChan signal, before DoneChan close", handle.LockName, handle.UUID)
+			// The worker may have already exited on a lost lease: signal by close, never by send.
 			close(desc.DoneChan)
-			debug("(stopLeaseRenewWorker %q %q) after DoneChan close", handle.LockName, handle.UUID)
+			debug("(stopLeaseRenewWorker %q %q) after DoneChan close, waiting for worker to stop", handle.LockName, handle.UUID)
+			<-desc.StoppedChan
+			debug("(stopLeaseRenewWorker %q %q) worker stopped", handle.LockName, handle.UUID)
 		}
 	}
 
