@@ -317,11 +317,11 @@ func TestAcquire_QueuedWaiterKeepsPlaceWhenLeaseRenewed(t *testing.T) {
 			inner := optimistic_locking_store.NewInMemoryStore()
 			holder := NewOptimisticLockingStorageBasedBackend(inner)
 			holderHandle := mustAcquire(t, holder, AcquireOptions{})
-			// An earlier entry is about to expire.
+			// An earlier entry is half-way to expiry.
 			queuedAt := time.Now().Unix() - 100
 			if queuedEarlier {
 				if err := holder.changeLease(holderHandle, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
-					l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: queuedAt, ExpireAtTimestamp: time.Now().Unix() + 1}
+					l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: queuedAt, ExpireAtTimestamp: time.Now().Unix() + DistributedLockLeaseTTLSeconds/2}
 					setLockLeaseIntoStoreValue(l, value)
 					return nil
 				}); err != nil {
