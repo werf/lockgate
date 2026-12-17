@@ -168,12 +168,12 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 		return nil
 	})
 	if err != nil {
-		return newLease, err
+		return nil, err
 	}
-	if newLease != nil {
-		return newLease, nil
+	if newLease == nil {
+		return nil, ErrShouldWait
 	}
-	return newLease, ErrShouldWait
+	return newLease, nil
 }
 
 // Renew queue member's expiration

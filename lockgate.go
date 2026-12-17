@@ -25,7 +25,9 @@ type AcquireOptions struct {
 	Shared      bool
 	AcquirerId  string
 
-	OnWaitFunc      func(lockName string, doWait func() error) error
+	OnWaitFunc func(lockName string, doWait func() error) error
+	// OnLostLeaseFunc runs when renewing the lease finds it lost. It must not call
+	// Release for this lock: Release waits for the handler to return.
 	OnLostLeaseFunc func(lock LockHandle) error
 }
 

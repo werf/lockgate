@@ -1,6 +1,7 @@
 package distributed_locker
 
 import (
+	"errors"
 	"testing"
 	"time"
 
@@ -17,6 +18,7 @@ type hookStore struct {
 	inner          *optimistic_locking_store.InMemoryStore
 	afterFirstGet  func()
 	beforeFirstPut func()
+	putErr         error
 }
 
 func (s *hookStore) GetValue(key string) (*optimistic_locking_store.Value, error) {
@@ -35,6 +37,9 @@ func (s *hookStore) PutValue(key string, value *optimistic_locking_store.Value) 
 	if hook := s.beforeFirstPut; hook != nil {
 		s.beforeFirstPut = nil
 		hook()
+	}
+	if s.putErr != nil {
+		return s.putErr
 	}
 	return s.inner.PutValue(key, value)
 }
@@ -188,5 +193,38 @@ func TestAcquire_SharedTakeoverCanBeJoined(t *testing.T) {
 	second := mustAcquire(t, backend, AcquireOptions{Shared: true})
 	if second.UUID != first.UUID {
 		t.Fatalf("second shared acquirer got lease %s, want %s", second.UUID, first.UUID)
+	}
+}
+
+// A queued waiter reads a live lease that expires and is taken over before
+// it joins the queue. The waiter must wait instead of failing.
+func TestAcquire_QueuedWaiterWaitsAfterLeaseTakenOver(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+
+	store := &hookStore{inner: inner, afterFirstGet: func() {
+		expireLease(t, holder, holderHandle)
+		mustAcquire(t, holder, AcquireOptions{})
+	}}
+	waiter := NewOptimisticLockingStorageBasedBackend(store)
+
+	if handle, err := waiter.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+}
+
+// A takeover whose write fails with an error other than a version conflict
+// reports the error and no lease.
+func TestTakeIfOldest_FailedWriteReportsNoLease(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	handle := mustAcquire(t, holder, AcquireOptions{})
+	expireLease(t, holder, handle)
+
+	putErr := errors.New("store unavailable")
+	taker := NewOptimisticLockingStorageBasedBackend(&hookStore{inner: inner, putErr: putErr})
+	if lease, err := taker.TakeIfOldest(handle, "", false); !errors.Is(err, putErr) || lease != nil {
+		t.Fatalf("got lease %+v, err %v; want no lease and %q", lease, err, putErr)
 	}
 }
