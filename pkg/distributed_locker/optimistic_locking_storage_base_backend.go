@@ -27,6 +27,8 @@ func (handler *OptimisticLockingStorageBasedBackend) keyName(lockName string) st
 
 func (backend *OptimisticLockingStorageBasedBackend) Acquire(lockName string, opts AcquireOptions) (lockgate.LockHandle, error) {
 	storeKeyName := backend.keyName(lockName)
+	// A lease that changed between two reads is read once more; if it changes again, wait.
+	reread := false
 
 RETRY_ACQUIRE:
 	if value, err := backend.Store.GetValue(storeKeyName); err != nil {
@@ -45,6 +47,10 @@ RETRY_ACQUIRE:
 				debug("(acquire lock %q) old lease expired, try to take over!", lockName)
 
 				if newLease, err := backend.TakeIfOldest(oldLease.LockHandle, opts.AcquirerId, opts.Shared); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+					if reread {
+						return lockgate.LockHandle{}, ErrShouldWait
+					}
+					reread = true
 					debug("(acquire lock %q) lease changed since read, retry acquire ...", lockName)
 					goto RETRY_ACQUIRE
 				} else if err != nil {
@@ -60,6 +66,7 @@ RETRY_ACQUIRE:
 			if opts.Shared && oldLease.IsShared {
 				oldLease.SharedHoldersCount++
 				oldLease.ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
+				delete(oldLease.QueueMembers, opts.AcquirerId)
 				debug("(acquire lock %q) incremented shared holders counter for existing lease: %#v", lockName, oldLease)
 
 				setLockLeaseIntoStoreValue(oldLease, value)
@@ -75,6 +82,10 @@ RETRY_ACQUIRE:
 			}
 			// Keep acquirer's place in line by updating the expiration date
 			if err := backend.UpdateQueue(oldLease.LockHandle, opts.AcquirerId); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+				if reread {
+					return lockgate.LockHandle{}, ErrShouldWait
+				}
+				reread = true
 				debug("(acquire lock %q) lease changed since read, retry acquire ...", lockName)
 				goto RETRY_ACQUIRE
 			} else if err != nil {
@@ -118,9 +129,8 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 		newLease = nil
 
 		// The caller judged expiry on an earlier read: the holder may have renewed the lease since.
-		if !time.Now().After(time.Unix(currentLease.ExpireAtTimestamp, 0)) {
-			return ErrShouldWait
-		}
+		// Then only keep the acquirer's place in line.
+		live := !time.Now().After(time.Unix(currentLease.ExpireAtTimestamp, 0))
 
 		nextUp := &QueueMember{}
 		now := time.Now().Unix()
@@ -154,7 +164,7 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 			}
 		}
 
-		if nextUp.AcquirerId == "" || nextUp.AcquirerId == acquirerId {
+		if !live && (nextUp.AcquirerId == "" || nextUp.AcquirerId == acquirerId) {
 			// Generate a new UUID for the new acquirer
 			currentLease.UUID = uuid.New().String()
 			currentLease.ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
@@ -267,6 +277,10 @@ func extractLockLeaseFromStoreValue(value *optimistic_locking_store.Value) (*Loc
 	var lease *LockLeaseRecord
 	if err := json.Unmarshal([]byte(value.Data), &lease); err != nil {
 		return nil, err
+	}
+	// Records written before the acquirer queue have none.
+	if lease != nil && lease.QueueMembers == nil {
+		lease.QueueMembers = make(map[string]*QueueMember)
 	}
 	return lease, nil
 }

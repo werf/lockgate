@@ -1,6 +1,7 @@
 package distributed_locker
 
 import (
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -51,6 +52,9 @@ func TestDistributedLocker_ReleaseAfterLostLeaseReturns(t *testing.T) {
 type blockingRenewBackend struct {
 	renewing chan struct{}
 	unblock  chan struct{}
+	renewed  atomic.Bool
+	// releasedInRenewal records a Release before the renewal finished.
+	releasedInRenewal atomic.Bool
 }
 
 func (b *blockingRenewBackend) Acquire(lockName string, _ AcquireOptions) (lockgate.LockHandle, error) {
@@ -60,10 +64,14 @@ func (b *blockingRenewBackend) Acquire(lockName string, _ AcquireOptions) (lockg
 func (b *blockingRenewBackend) RenewLease(lockgate.LockHandle) error {
 	close(b.renewing)
 	<-b.unblock
+	b.renewed.Store(true)
 	return nil
 }
 
 func (b *blockingRenewBackend) Release(lockgate.LockHandle) error {
+	if !b.renewed.Load() {
+		b.releasedInRenewal.Store(true)
+	}
 	return nil
 }
 
@@ -101,5 +109,8 @@ func TestDistributedLocker_ReleaseWaitsForInFlightRenewal(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("release blocked after renewal finished")
+	}
+	if backend.releasedInRenewal.Load() {
+		t.Fatal("lease released in the backend while a renewal was in flight")
 	}
 }
