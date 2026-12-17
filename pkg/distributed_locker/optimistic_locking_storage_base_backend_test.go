@@ -2,6 +2,7 @@ package distributed_locker
 
 import (
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -307,43 +308,53 @@ func TestAcquire_WaitsWhenLeaseKeepsChanging(t *testing.T) {
 	}
 }
 
-// A queued waiter reads an expired lease that its holder renews before the
-// takeover. The waiter must wait and keep its place in the queue.
+// A waiter with an AcquirerId reads an expired lease that its holder renews
+// before the takeover. The waiter must wait and join the queue, or keep its
+// place there if it queued earlier.
 func TestAcquire_QueuedWaiterKeepsPlaceWhenLeaseRenewed(t *testing.T) {
-	inner := optimistic_locking_store.NewInMemoryStore()
-	holder := NewOptimisticLockingStorageBasedBackend(inner)
-	holderHandle := mustAcquire(t, holder, AcquireOptions{})
-	// The waiter queued long ago; its entry is about to expire.
-	queuedAt := time.Now().Unix() - 100
-	if err := holder.changeLease(holderHandle, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
-		l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: queuedAt, ExpireAtTimestamp: time.Now().Unix() + 1}
-		setLockLeaseIntoStoreValue(l, value)
-		return nil
-	}); err != nil {
-		t.Fatalf("queue waiter: %v", err)
-	}
-	expireLease(t, holder, holderHandle)
+	for _, queuedEarlier := range []bool{false, true} {
+		t.Run(fmt.Sprintf("queued earlier %t", queuedEarlier), func(t *testing.T) {
+			inner := optimistic_locking_store.NewInMemoryStore()
+			holder := NewOptimisticLockingStorageBasedBackend(inner)
+			holderHandle := mustAcquire(t, holder, AcquireOptions{})
+			// An earlier entry is about to expire.
+			queuedAt := time.Now().Unix() - 100
+			if queuedEarlier {
+				if err := holder.changeLease(holderHandle, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+					l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: queuedAt, ExpireAtTimestamp: time.Now().Unix() + 1}
+					setLockLeaseIntoStoreValue(l, value)
+					return nil
+				}); err != nil {
+					t.Fatalf("queue waiter: %v", err)
+				}
+			}
+			expireLease(t, holder, holderHandle)
 
-	store := &hookStore{inner: inner, afterFirstGet: func() {
-		if err := holder.RenewLease(holderHandle); err != nil {
-			t.Errorf("holder renew: %v", err)
-		}
-	}}
-	waiter := NewOptimisticLockingStorageBasedBackend(store)
+			store := &hookStore{inner: inner, afterFirstGet: func() {
+				if err := holder.RenewLease(holderHandle); err != nil {
+					t.Errorf("holder renew: %v", err)
+				}
+			}}
+			waiter := NewOptimisticLockingStorageBasedBackend(store)
 
-	if handle, err := waiter.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
-		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
-	}
-	stored := storedLease(t, inner)
-	if stored.UUID != holderHandle.UUID {
-		t.Fatalf("lease %s taken over, want %s", stored.UUID, holderHandle.UUID)
-	}
-	entry, ok := stored.QueueMembers["waiter"]
-	if !ok {
-		t.Fatal("waiter is not in the queue")
-	}
-	if entry.AcquiredAtTimestamp != queuedAt || entry.ExpireAtTimestamp < time.Now().Unix()+DistributedLockLeaseTTLSeconds-1 {
-		t.Fatalf("waiter entry %+v; want queued at %d with a refreshed expiry", entry, queuedAt)
+			if handle, err := waiter.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+				t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+			}
+			stored := storedLease(t, inner)
+			if stored.UUID != holderHandle.UUID {
+				t.Fatalf("lease %s taken over, want %s", stored.UUID, holderHandle.UUID)
+			}
+			entry, ok := stored.QueueMembers["waiter"]
+			if !ok {
+				t.Fatal("waiter is not in the queue")
+			}
+			if entry.ExpireAtTimestamp < time.Now().Unix()+DistributedLockLeaseTTLSeconds-1 {
+				t.Fatalf("waiter entry %+v has no refreshed expiry", entry)
+			}
+			if queuedEarlier && entry.AcquiredAtTimestamp != queuedAt {
+				t.Fatalf("waiter entry %+v lost its place queued at %d", entry, queuedAt)
+			}
+		})
 	}
 }
 
