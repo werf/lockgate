@@ -114,3 +114,56 @@ func TestDistributedLocker_ReleaseWaitsForInFlightRenewal(t *testing.T) {
 		t.Fatal("lease released in the backend while a renewal was in flight")
 	}
 }
+
+// A non-blocking acquire does not take a lock held by another locker until it
+// is released.
+func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
+	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+	holder, other := NewDistributedLocker(backend), NewDistributedLocker(backend)
+
+	_, handle, err := holder.Acquire(testLockName, lockgate.AcquireOptions{})
+	if err != nil {
+		t.Fatalf("acquire: %v", err)
+	}
+	if acquired, _, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true}); acquired || err != nil {
+		t.Fatalf("got acquired %t, err %v; want the held lock not taken", acquired, err)
+	}
+
+	if err := holder.Release(handle); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	acquired, handle, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true})
+	if !acquired || err != nil {
+		t.Fatalf("got acquired %t, err %v; want the released lock taken", acquired, err)
+	}
+	if err := other.Release(handle); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+}
+
+// HoldLease renews a lease acquired by another process. When that process
+// releases the lease while an acquirer is queued, HoldLease must return and
+// stop renewing it, so the queued acquirer gets the lock.
+func TestDistributedLocker_HoldLeaseReturnsAfterRelease(t *testing.T) {
+	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+	holder := mustAcquire(t, backend, AcquireOptions{})
+	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+
+	held := make(chan struct{})
+	go func() {
+		defer close(held)
+		NewDistributedLocker(backend).HoldLease(testLockName, holder.UUID)
+	}()
+	if err := backend.Release(holder); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+
+	select {
+	case <-held:
+	case <-time.After(3 * DistributedLockLeaseRenewPeriodSeconds * time.Second):
+		t.Fatal("HoldLease kept renewing the released lease")
+	}
+	mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
+}

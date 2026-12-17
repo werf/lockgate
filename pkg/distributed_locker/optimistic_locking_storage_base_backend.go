@@ -114,6 +114,10 @@ RETRY_ACQUIRE:
 
 func (backend *OptimisticLockingStorageBasedBackend) RenewLease(handle lockgate.LockHandle) error {
 	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, lease *LockLeaseRecord) error {
+		// Release keeps a lease without holders in the store for queued acquirers; it must not come back to life.
+		if lease.SharedHoldersCount <= 0 {
+			return ErrNoExistingLockLeaseFound
+		}
 		lease.ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
 		setLockLeaseIntoStoreValue(lease, value)
 		return nil
@@ -150,6 +154,10 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 			if nextUp.AcquiredAtTimestamp == 0 || l.AcquiredAtTimestamp < nextUp.AcquiredAtTimestamp {
 				nextUp = l
 			}
+		}
+		// An acquirer without an AcquirerId has no place in line to keep: it waits without writing.
+		if acquirerId == "" && nextUp.AcquirerId != "" {
+			return ErrShouldWait
 		}
 		// Remove expired QueueMembers
 		for _, key := range expired {
