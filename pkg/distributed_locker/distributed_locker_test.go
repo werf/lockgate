@@ -3,6 +3,7 @@ package distributed_locker
 import (
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/werf/lockgate"
@@ -160,39 +161,37 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 // HoldLease must then return and stop renewing it, so the queued acquirer gets
 // the lock.
 func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
-	inner := optimistic_locking_store.NewInMemoryStore()
-	backend := NewOptimisticLockingStorageBasedBackend(inner)
-	holder := mustAcquire(t, backend, AcquireOptions{})
-	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
-		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
-	}
-	expireLease(t, backend, holder)
+	synctest.Test(t, func(t *testing.T) {
+		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+		holder := mustAcquire(t, backend, AcquireOptions{})
 
-	held := make(chan struct{})
-	go func() {
-		defer close(held)
-		NewDistributedLocker(backend).HoldLease(testLockName, holder.UUID)
-	}()
+		held := make(chan struct{})
+		go func() {
+			defer close(held)
+			NewDistributedLocker(backend).HoldLease(testLockName, holder.UUID)
+		}()
 
-	renewDeadline := time.Now().Add(3 * DistributedLockLeaseRenewPeriodSeconds * time.Second)
-	for storedLease(t, inner).ExpireAtTimestamp < time.Now().Unix() {
+		// Past several TTLs, between two renewals.
+		time.Sleep((3*DistributedLockLeaseTTLSeconds + 1) * time.Second)
 		select {
 		case <-held:
 			t.Fatal("HoldLease returned before the lease was released")
-		case <-time.After(100 * time.Millisecond):
+		default:
 		}
-		if time.Now().After(renewDeadline) {
-			t.Fatal("HoldLease did not renew the lease")
+		if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+			t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 		}
-	}
 
-	if err := backend.Release(holder); err != nil {
-		t.Fatalf("release: %v", err)
-	}
-	select {
-	case <-held:
-	case <-time.After(3 * DistributedLockLeaseRenewPeriodSeconds * time.Second):
-		t.Fatal("HoldLease kept renewing the released lease")
-	}
-	mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
+		if err := backend.Release(holder); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		time.Sleep(DistributedLockLeaseRenewPeriodSeconds * time.Second)
+		synctest.Wait()
+		select {
+		case <-held:
+		default:
+			t.Fatal("HoldLease kept renewing the released lease")
+		}
+		mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
+	})
 }
