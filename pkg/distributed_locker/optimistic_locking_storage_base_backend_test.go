@@ -147,8 +147,9 @@ func TestAcquire_TakeoverUsesRequestedSharedMode(t *testing.T) {
 }
 
 // The waiter's takeover write conflicts with another acquirer joining the
-// queue; on retry that acquirer is first in line. The waiter must not report
-// the lease of its failed write as acquired.
+// queue; on retry that acquirer is first in line. The waiter (queued itself,
+// so it does not give up before the takeover) must not report the lease of its
+// failed write as acquired.
 func TestAcquire_FailedTakeoverWriteIsNotReported(t *testing.T) {
 	inner := optimistic_locking_store.NewInMemoryStore()
 	holder := NewOptimisticLockingStorageBasedBackend(inner)
@@ -162,7 +163,7 @@ func TestAcquire_FailedTakeoverWriteIsNotReported(t *testing.T) {
 	}}
 	waiter := NewOptimisticLockingStorageBasedBackend(store)
 
-	handle, err := waiter.Acquire(testLockName, AcquireOptions{})
+	handle, err := waiter.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"})
 	if !IsErrShouldWait(err) {
 		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 	}
@@ -509,12 +510,20 @@ func TestRenewLease(t *testing.T) {
 	inner := optimistic_locking_store.NewInMemoryStore()
 	backend := NewOptimisticLockingStorageBasedBackend(inner)
 	old := mustAcquire(t, backend, AcquireOptions{})
-	expireLease(t, backend, old)
+	// The lease is live and expires soon.
+	if err := backend.changeLease(old, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+		l.ExpireAtTimestamp = time.Now().Unix() + 1
+		setLockLeaseIntoStoreValue(l, value)
+		return nil
+	}); err != nil {
+		t.Fatalf("shorten lease: %v", err)
+	}
 
+	renewedAt := time.Now().Unix()
 	if err := backend.RenewLease(old); err != nil {
 		t.Fatalf("renew: %v", err)
 	}
-	if stored := storedLease(t, inner); stored.ExpireAtTimestamp < time.Now().Unix()+DistributedLockLeaseTTLSeconds-1 {
+	if stored := storedLease(t, inner); stored.ExpireAtTimestamp < renewedAt+DistributedLockLeaseTTLSeconds {
 		t.Fatalf("renewed lease %+v expires too early", stored)
 	}
 
@@ -534,8 +543,9 @@ func TestRenewLease(t *testing.T) {
 
 // A lease released while an acquirer is queued stays in the store. Renewing it
 // (HoldLease renews a lease acquired by another process) must fail rather than
-// make it live again and keep the queued acquirer waiting.
-func TestRenewLease_FailsForReleasedLeaseKeptForQueue(t *testing.T) {
+// make it live again and keep the queued acquirer waiting. Releasing it again
+// must fail too.
+func TestReleasedLeaseKeptForQueue_CannotBeRenewedOrReleased(t *testing.T) {
 	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
 	holder := mustAcquire(t, backend, AcquireOptions{})
 	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
@@ -547,6 +557,9 @@ func TestRenewLease_FailsForReleasedLeaseKeptForQueue(t *testing.T) {
 
 	if err := backend.RenewLease(holder); !IsErrNoExistingLockLeaseFound(err) {
 		t.Fatalf("renew of a released lease: %v; want %q", err, ErrNoExistingLockLeaseFound)
+	}
+	if err := backend.Release(holder); !IsErrNoExistingLockLeaseFound(err) {
+		t.Fatalf("second release: %v; want %q", err, ErrNoExistingLockLeaseFound)
 	}
 	mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
 }
@@ -590,5 +603,99 @@ func TestAcquire_WaitsWithoutWritingBehindQueuedAcquirer(t *testing.T) {
 	other := NewOptimisticLockingStorageBasedBackend(&hookStore{inner: inner, putErr: errors.New("unexpected write")})
 	if handle, err := other.Acquire(testLockName, AcquireOptions{}); !IsErrShouldWait(err) {
 		t.Fatalf("acquirer outside the queue got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+}
+
+// A shared lease is released while an acquirer is queued; the releaser's clock
+// runs ahead, so the stored expiry is still in the future for the others. A
+// shared acquirer must not join the released lease; the queued acquirer must
+// take the lock.
+func TestAcquire_ReleasedLeaseWithFutureExpiryIsNotLive(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	backend := NewOptimisticLockingStorageBasedBackend(inner)
+	holder := mustAcquire(t, backend, AcquireOptions{Shared: true})
+	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+	if err := backend.Release(holder); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if err := backend.changeLease(holder, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+		l.ExpireAtTimestamp = time.Now().Unix() + 5
+		setLockLeaseIntoStoreValue(l, value)
+		return nil
+	}); err != nil {
+		t.Fatalf("move expiry: %v", err)
+	}
+
+	if handle, err := backend.Acquire(testLockName, AcquireOptions{Shared: true}); !IsErrShouldWait(err) {
+		t.Fatalf("shared acquirer got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+	handle := mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
+	if stored := storedLease(t, inner); stored.UUID != handle.UUID || handle.UUID == holder.UUID || stored.SharedHoldersCount != 1 {
+		t.Fatalf("waiter got lease %s, stored %+v, released %s", handle.UUID, stored, holder.UUID)
+	}
+}
+
+// An acquirer whose queue entry expired asks for the lock again while the
+// lease is held. It must queue anew behind an acquirer that queued after it
+// but kept its entry.
+func TestAcquire_ExpiredQueueEntryLosesItsPlace(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	backend := NewOptimisticLockingStorageBasedBackend(inner)
+	holder := mustAcquire(t, backend, AcquireOptions{})
+	if err := backend.changeLease(holder, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+		now := time.Now().Unix()
+		l.QueueMembers["first"] = &QueueMember{AcquirerId: "first", AcquiredAtTimestamp: now - 20, ExpireAtTimestamp: now - 2}
+		l.QueueMembers["second"] = &QueueMember{AcquirerId: "second", AcquiredAtTimestamp: now - 5, ExpireAtTimestamp: now + DistributedLockLeaseTTLSeconds}
+		setLockLeaseIntoStoreValue(l, value)
+		return nil
+	}); err != nil {
+		t.Fatalf("queue acquirers: %v", err)
+	}
+
+	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "first"}); !IsErrShouldWait(err) {
+		t.Fatalf("first got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+	if err := backend.Release(holder); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "first"}); !IsErrShouldWait(err) {
+		t.Fatalf("first got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
+	}
+	mustAcquire(t, backend, AcquireOptions{AcquirerId: "second"})
+}
+
+// The takeover write of the acquirer first in line conflicts with another
+// acquirer joining the queue. The first acquirer must read the lease again and
+// take the lock.
+func TestAcquire_RetriesTakeoverAfterWriteConflict(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	holder := NewOptimisticLockingStorageBasedBackend(inner)
+	holderHandle := mustAcquire(t, holder, AcquireOptions{})
+	if err := holder.changeLease(holderHandle, func(value *optimistic_locking_store.Value, l *LockLeaseRecord) error {
+		now := time.Now().Unix()
+		l.QueueMembers["waiter"] = &QueueMember{AcquirerId: "waiter", AcquiredAtTimestamp: now - 5, ExpireAtTimestamp: now + DistributedLockLeaseTTLSeconds}
+		setLockLeaseIntoStoreValue(l, value)
+		return nil
+	}); err != nil {
+		t.Fatalf("queue waiter: %v", err)
+	}
+	expireLease(t, holder, holderHandle)
+
+	store := &hookStore{inner: inner, beforeFirstPut: func() {
+		if err := holder.UpdateQueue(holderHandle, "late"); err != nil {
+			t.Errorf("queue another acquirer: %v", err)
+		}
+	}}
+	waiter := NewOptimisticLockingStorageBasedBackend(store)
+
+	handle := mustAcquire(t, waiter, AcquireOptions{AcquirerId: "waiter"})
+	stored := storedLease(t, inner)
+	if stored.UUID != handle.UUID || handle.UUID == holderHandle.UUID {
+		t.Fatalf("waiter got lease %s, stored %s, expired %s", handle.UUID, stored.UUID, holderHandle.UUID)
+	}
+	if _, ok := stored.QueueMembers["late"]; !ok {
+		t.Fatal("the acquirer that joined during the takeover left the queue")
 	}
 }

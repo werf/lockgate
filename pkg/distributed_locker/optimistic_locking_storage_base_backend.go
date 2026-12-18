@@ -41,9 +41,9 @@ RETRY_ACQUIRE:
 		} else if oldLease != nil {
 			debug("(acquire lock %q) oldLease -> %#v", lockName, oldLease)
 
-			// If the lease is expired, create a new lease for the caller if
+			// If the lease is expired or released, create a new lease for the caller if
 			// nobody else is waiting for they're first in line
-			if time.Now().After(time.Unix(oldLease.ExpireAtTimestamp, 0)) {
+			if !oldLease.isLive() {
 				debug("(acquire lock %q) old lease expired, try to take over!", lockName)
 
 				if newLease, err := backend.TakeIfOldest(oldLease.LockHandle, opts.AcquirerId, opts.Shared); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
@@ -114,7 +114,7 @@ RETRY_ACQUIRE:
 
 func (backend *OptimisticLockingStorageBasedBackend) RenewLease(handle lockgate.LockHandle) error {
 	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, lease *LockLeaseRecord) error {
-		// Release keeps a lease without holders in the store for queued acquirers; it must not come back to life.
+		// A lease released and kept for queued acquirers (see isLive).
 		if lease.SharedHoldersCount <= 0 {
 			return ErrNoExistingLockLeaseFound
 		}
@@ -134,7 +134,7 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 
 		// The caller judged expiry on an earlier read: the holder may have renewed the lease since.
 		// Then only keep the acquirer's place in line.
-		live := !time.Now().After(time.Unix(currentLease.ExpireAtTimestamp, 0))
+		live := currentLease.isLive()
 		if live && acquirerId == "" {
 			return ErrShouldWait
 		}
@@ -203,8 +203,9 @@ func (backend *OptimisticLockingStorageBasedBackend) UpdateQueue(handle lockgate
 		return nil
 	}
 	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
-		if _, ok := currentLease.QueueMembers[acquirerId]; ok {
-			currentLease.QueueMembers[acquirerId].ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
+		// An expired entry has lost its place in line: the acquirer queues anew.
+		if member, ok := currentLease.QueueMembers[acquirerId]; ok && member.ExpireAtTimestamp >= time.Now().Unix() {
+			member.ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
 		} else {
 			currentLease.QueueMembers[acquirerId] = &QueueMember{
 				AcquirerId:          acquirerId,
@@ -221,6 +222,10 @@ func (backend *OptimisticLockingStorageBasedBackend) UpdateQueue(handle lockgate
 
 func (backend *OptimisticLockingStorageBasedBackend) Release(handle lockgate.LockHandle) error {
 	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
+		// A lease released and kept for queued acquirers (see isLive).
+		if currentLease.SharedHoldersCount <= 0 {
+			return ErrNoExistingLockLeaseFound
+		}
 		currentLease.SharedHoldersCount--
 		now := time.Now().Unix()
 		var expired []string
@@ -238,7 +243,8 @@ func (backend *OptimisticLockingStorageBasedBackend) Release(handle lockgate.Loc
 				unsetLockLeaseFromStoreValue(value)
 				return nil
 			}
-			// Expire the lease so the waiting QueueMembers can acquire it
+			// Expire the lease so the waiting QueueMembers can acquire it (older lockgate
+			// versions sharing the store tell a released lease by its expiry only)
 			currentLease.ExpireAtTimestamp = time.Now().Add(-1 * time.Second).Unix()
 		}
 		setLockLeaseIntoStoreValue(currentLease, value)
@@ -278,6 +284,13 @@ RETRY_CHANGE:
 
 		return nil
 	}
+}
+
+// Release keeps a lease without holders in the store for queued acquirers. Such a
+// lease is not live whatever its expiry says (the releaser's clock may run ahead),
+// and must not come back to life.
+func (lease *LockLeaseRecord) isLive() bool {
+	return lease.SharedHoldersCount > 0 && !time.Now().After(time.Unix(lease.ExpireAtTimestamp, 0))
 }
 
 func extractLockLeaseFromStoreValue(value *optimistic_locking_store.Value) (*LockLeaseRecord, error) {

@@ -125,8 +125,22 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
-	if acquired, _, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true}); acquired || err != nil {
-		t.Fatalf("got acquired %t, err %v; want the held lock not taken", acquired, err)
+	type result struct {
+		acquired bool
+		err      error
+	}
+	results := make(chan result, 1)
+	go func() {
+		acquired, _, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true})
+		results <- result{acquired, err}
+	}()
+	select {
+	case r := <-results:
+		if r.acquired || r.err != nil {
+			t.Fatalf("got acquired %t, err %v; want the held lock not taken", r.acquired, r.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("non-blocking acquire of a held lock did not return")
 	}
 
 	if err := holder.Release(handle); err != nil {
@@ -141,25 +155,40 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 	}
 }
 
-// HoldLease renews a lease acquired by another process. When that process
-// releases the lease while an acquirer is queued, HoldLease must return and
-// stop renewing it, so the queued acquirer gets the lock.
-func TestDistributedLocker_HoldLeaseReturnsAfterRelease(t *testing.T) {
-	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+// HoldLease renews a lease acquired by another process until that process
+// releases it. With an acquirer queued, the released lease stays in the store;
+// HoldLease must then return and stop renewing it, so the queued acquirer gets
+// the lock.
+func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
+	inner := optimistic_locking_store.NewInMemoryStore()
+	backend := NewOptimisticLockingStorageBasedBackend(inner)
 	holder := mustAcquire(t, backend, AcquireOptions{})
 	if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
 		t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 	}
+	expireLease(t, backend, holder)
 
 	held := make(chan struct{})
 	go func() {
 		defer close(held)
 		NewDistributedLocker(backend).HoldLease(testLockName, holder.UUID)
 	}()
+
+	renewDeadline := time.Now().Add(3 * DistributedLockLeaseRenewPeriodSeconds * time.Second)
+	for storedLease(t, inner).ExpireAtTimestamp < time.Now().Unix() {
+		select {
+		case <-held:
+			t.Fatal("HoldLease returned before the lease was released")
+		case <-time.After(100 * time.Millisecond):
+		}
+		if time.Now().After(renewDeadline) {
+			t.Fatal("HoldLease did not renew the lease")
+		}
+	}
+
 	if err := backend.Release(holder); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-
 	select {
 	case <-held:
 	case <-time.After(3 * DistributedLockLeaseRenewPeriodSeconds * time.Second):
