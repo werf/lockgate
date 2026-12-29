@@ -44,6 +44,13 @@ func IsErrNoExistingLockLeaseFound(err error) bool {
 	return err.Error() == ErrNoExistingLockLeaseFound.Error()
 }
 
+// DistributedLockerBackend keeps the leases of locks.
+//
+// DistributedLocker bounds every RenewLease by a deadline in its ctx. If the backend
+// ignores ctx, every call that hangs keeps one goroutine until it returns. After the
+// deadline, Release with a live context may release the lease while such a call is still
+// in progress. So RenewLease must reject a late renewal of a released lease: the
+// backends of this package check the UUID and the number of holders for that.
 type DistributedLockerBackend interface {
 	Acquire(ctx context.Context, lockName string, opts AcquireOptions) (lockgate.LockHandle, error)
 	RenewLease(ctx context.Context, handle lockgate.LockHandle) error

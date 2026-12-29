@@ -2,8 +2,10 @@ package distributed_locker
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
+	"slices"
 	"sync"
 	"time"
 
@@ -11,8 +13,10 @@ import (
 )
 
 type DistributedLocker struct {
-	mux               sync.Mutex
-	leaseRenewWorkers map[string]*LeaseRenewWorkerDescriptor
+	mux sync.Mutex
+	// leaseRenewWorkers has the workers of a lease by its UUID, oldest first. Only the last
+	// one may be running: the others are kept until all their holders release the lock.
+	leaseRenewWorkers map[string][]*LeaseRenewWorkerDescriptor
 
 	Backend DistributedLockerBackend
 }
@@ -22,13 +26,17 @@ type LeaseRenewWorkerDescriptor struct {
 	StoppedChan        chan struct{}
 	SharedLeaseCounter int64
 
-	cancel context.CancelFunc
+	cancel      context.CancelFunc
+	lastRenewAt time.Time
+	// stopped is set before the worker exits, when it loses the lease or is told to stop.
+	stopped bool
+	lost    bool
 }
 
 func NewDistributedLocker(backend DistributedLockerBackend) *DistributedLocker {
 	return &DistributedLocker{
 		Backend:           backend,
-		leaseRenewWorkers: make(map[string]*LeaseRenewWorkerDescriptor),
+		leaseRenewWorkers: make(map[string][]*LeaseRenewWorkerDescriptor),
 	}
 }
 
@@ -40,34 +48,21 @@ func (l *DistributedLocker) Acquire(ctx context.Context, lockName string, opts l
 func (l *DistributedLocker) HoldLease(ctx context.Context, lockName string, uuid string) {
 	debug("(hold %q) uuid=%s", lockName, uuid)
 	lockHandle := lockgate.LockHandle{UUID: uuid, LockName: lockName}
-	done := make(chan struct{})
-	opts := lockgate.AcquireOptions{
-		OnLostLeaseFunc: func(lockHandle lockgate.LockHandle) error {
-			debug("(lost lease %q) uuid=%s", lockHandle.LockName, lockHandle.UUID)
-			close(done)
-			return nil
-		},
+	desc := l.runLeaseRenewWorker(lockHandle, lockgate.AcquireOptions{}, false)
+
+	select {
+	case <-desc.StoppedChan:
+		debug("(hold %q) uuid=%s worker stopped", lockName, uuid)
+	case <-ctx.Done():
+		debug("(hold %q) uuid=%s stop: %s", lockName, uuid, ctx.Err())
 	}
-	l.runLeaseRenewWorker(lockHandle, opts)
 
-	ticker := time.NewTicker(DistributedLockLeaseRenewPeriodSeconds * time.Second)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-done:
-			debug("done holding lease")
-			return
-		case <-ctx.Done():
-			debug("(hold %q) uuid=%s stop: %s", lockName, uuid, ctx.Err())
-			// With ctx done this tells the worker to stop without waiting for it.
-			_ = l.stopLeaseRenewWorker(ctx, lockHandle)
-			return
-		case <-ticker.C:
-			if !l.isLeaseRenewWorkerActive(lockHandle) {
-				return
-			}
-		}
+	l.mux.Lock()
+	defer l.mux.Unlock()
+	// Unless the lease was lost, a stopped worker means that Release has already taken the
+	// place of HoldLease among the holders.
+	if desc.SharedLeaseCounter > 0 && (desc.lost || !desc.stopped) {
+		l.removeSharedHolder(lockHandle, desc)
 	}
 }
 
@@ -111,24 +106,38 @@ RETRY_ACQUIRE:
 			goto RETRY_ACQUIRE
 		}
 	} else if err != nil {
+		if ctx.Err() != nil {
+			err = fmt.Errorf("acquire lock %q: %w", lockName, withContextError(ctx, err))
+		}
 		return false, lockgate.LockHandle{}, err
 	} else {
-		l.runLeaseRenewWorker(lockHandle, opts)
+		l.runLeaseRenewWorker(lockHandle, opts, true)
 		return true, lockHandle, nil
 	}
 }
 
+// Release stops renewing the lease if the lock has no other holders in this locker, and
+// releases the lock in the backend. It does not call the backend with a ctx that is
+// already done. If ctx is done before the backend has released the lock, the holder
+// keeps its share of the lock for the next call.
+//
+// The holders of a shared lock have equal handles, so Release cannot tell which of them
+// calls it. It first gives up the shares whose lease is not renewed any more, after an
+// unfinished Release or a lost lease, and stops the renewals only with the last share.
+// So a repeated Release never stops the renewals of another holder, but a share that is
+// never released keeps the lease of a later holder renewed even after its release.
 func (l *DistributedLocker) Release(ctx context.Context, handle lockgate.LockHandle) error {
 	debug("(release lock %q) %#v", handle.LockName, handle)
 	return l.release(ctx, handle)
 }
 
 func (l *DistributedLocker) release(ctx context.Context, handle lockgate.LockHandle) error {
-	if err := l.stopLeaseRenewWorker(ctx, handle); err != nil {
+	desc, err := l.stopLeaseRenewWorker(ctx, handle)
+	if err != nil {
 		return err
 	}
 
-	err := ctx.Err()
+	err = ctx.Err()
 	if err == nil {
 		err = l.Backend.Release(ctx, handle)
 	}
@@ -137,8 +146,8 @@ func (l *DistributedLocker) release(ctx context.Context, handle lockgate.LockHan
 		// TODO: which should be saved
 		return err
 	} else if err != nil && ctx.Err() != nil {
-		l.restoreSharedHolder(handle)
-		return fmt.Errorf("release lock %q: %w", handle.LockName, err)
+		l.restoreSharedHolder(handle, desc)
+		return fmt.Errorf("release lock %q: %w", handle.LockName, withContextError(ctx, err))
 	} else if err != nil {
 		return err
 	} else {
@@ -146,18 +155,42 @@ func (l *DistributedLocker) release(ctx context.Context, handle lockgate.LockHan
 	}
 }
 
-// restoreSharedHolder counts again a holder whose release the backend may not know
-// about. The last holder has stopped the worker: its lease is left to expire.
-func (l *DistributedLocker) restoreSharedHolder(handle lockgate.LockHandle) {
-	l.mux.Lock()
-	defer l.mux.Unlock()
+// removeSharedHolder must be called with the mutex locked. The last holder stops the worker.
+func (l *DistributedLocker) removeSharedHolder(handle lockgate.LockHandle, desc *LeaseRenewWorkerDescriptor) {
+	desc.SharedLeaseCounter--
+	if desc.SharedLeaseCounter > 0 {
+		return
+	}
 
-	if desc, hasKey := l.leaseRenewWorkers[handle.UUID]; hasKey {
-		desc.SharedLeaseCounter++
+	workers := slices.DeleteFunc(l.leaseRenewWorkers[handle.UUID], func(d *LeaseRenewWorkerDescriptor) bool { return d == desc })
+	if len(workers) == 0 {
+		delete(l.leaseRenewWorkers, handle.UUID)
+	} else {
+		l.leaseRenewWorkers[handle.UUID] = workers
+	}
+
+	if !desc.stopped {
+		desc.stopped = true
+		close(desc.DoneChan)
+		desc.cancel()
 	}
 }
 
-func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts lockgate.AcquireOptions) {
+// restoreSharedHolder counts again a holder whose release the backend may not know about. The
+// last holder has stopped the worker: its lease is left to expire.
+func (l *DistributedLocker) restoreSharedHolder(handle lockgate.LockHandle, desc *LeaseRenewWorkerDescriptor) {
+	l.mux.Lock()
+	defer l.mux.Unlock()
+
+	if desc.SharedLeaseCounter == 0 {
+		l.leaseRenewWorkers[handle.UUID] = slices.Insert(l.leaseRenewWorkers[handle.UUID], 0, desc)
+	}
+	desc.SharedLeaseCounter++
+}
+
+// runLeaseRenewWorker adds a holder to the running worker or, if there is none, starts
+// one. An acquired lease has just been extended in the storage, unlike a held one.
+func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts lockgate.AcquireOptions, acquired bool) *LeaseRenewWorkerDescriptor {
 	debug("(runLeaseRenewWorker %q %q) before lock", handle.LockName, handle.UUID)
 	l.mux.Lock()
 	defer func() {
@@ -166,7 +199,8 @@ func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts
 	}()
 	debug("(runLeaseRenewWorker %q %q) after lock", handle.LockName, handle.UUID)
 
-	if desc, hasKey := l.leaseRenewWorkers[handle.UUID]; !hasKey {
+	workers := l.leaseRenewWorkers[handle.UUID]
+	if n := len(workers); n == 0 || workers[n-1].stopped {
 		// Not the context of the acquirer: the lease is renewed until Release.
 		ctx, cancel := context.WithCancel(context.Background())
 		desc := &LeaseRenewWorkerDescriptor{
@@ -174,22 +208,27 @@ func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts
 			StoppedChan:        make(chan struct{}),
 			SharedLeaseCounter: 1,
 			cancel:             cancel,
+			// The lease counts as just renewed.
+			lastRenewAt: time.Now(),
 		}
-		l.leaseRenewWorkers[handle.UUID] = desc
+		l.leaseRenewWorkers[handle.UUID] = append(workers, desc)
 		go func() {
 			defer cancel()
 			defer close(desc.StoppedChan)
-			l.leaseRenewWorker(ctx, handle, opts, desc.DoneChan)
+			l.leaseRenewWorker(ctx, handle, opts, desc)
 		}()
+		return desc
 	} else {
+		desc := workers[n-1]
 		desc.SharedLeaseCounter++
+		if acquired {
+			desc.lastRenewAt = time.Now()
+		}
+		return desc
 	}
 }
 
-func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgate.LockHandle, opts lockgate.AcquireOptions, doneChan chan struct{}) {
-	// The lease counts as just renewed.
-	lastRenewAt := time.Now()
-
+func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgate.LockHandle, opts lockgate.AcquireOptions, desc *LeaseRenewWorkerDescriptor) {
 	ticker := time.NewTicker(DistributedLockLeaseRenewPeriodSeconds * time.Second)
 	defer ticker.Stop()
 
@@ -202,28 +241,25 @@ func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgat
 			// could follow at once.
 			ticker.Reset(DistributedLockLeaseRenewPeriodSeconds * time.Second)
 
-			if !l.isLeaseRenewWorkerActive(handle) {
+			if !l.isLeaseRenewWorkerActive(handle, desc) {
 				debug("(leaseRenewWorker %q %q) already stopped, ignore check", handle.LockName, handle.UUID)
 				continue
 			}
 
 			debug("(leaseRenewWorker %q %q) do lease renew", handle.LockName, handle.UUID)
 
-			err := l.renewLease(ctx, handle, lastRenewAt)
-			// Aborted by stopLeaseRenewWorker: neither a lock server error nor a lost lease.
+			err := l.renewLease(ctx, handle, desc)
+			// Aborted by removeSharedHolder: neither a lock server error nor a lost lease.
 			if ctx.Err() != nil {
 				return
 			}
 
-			lost := IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err)
-			if err == nil {
-				lastRenewAt = time.Now()
-			} else if !lost {
+			gone := IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err)
+			if err != nil && !gone {
 				fmt.Fprintf(os.Stderr, "ERROR: lock server respond with an error: %s\n", err)
-				lost = time.Since(lastRenewAt) >= DistributedLockLeaseTTLSeconds*time.Second
 			}
 
-			if lost {
+			if lost := l.recordRenewal(desc, err == nil, gone); lost {
 				fmt.Fprintf(os.Stderr, "ERROR: lost lease %s for lock %q\n", handle.UUID, handle.LockName)
 				if opts.OnLostLeaseFunc != nil {
 					if err := opts.OnLostLeaseFunc(handle); err != nil {
@@ -233,11 +269,25 @@ func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgat
 				return
 			}
 
-		case <-doneChan:
+		case <-desc.DoneChan:
 			debug("(leaseRenewWorker %q %q) stopped!", handle.LockName, handle.UUID)
 			return
 		}
 	}
+}
+
+// recordRenewal returns true if the lease is lost. The worker counts as stopped from
+// then on, before it exits, so that the next holder starts another one.
+func (l *DistributedLocker) recordRenewal(desc *LeaseRenewWorkerDescriptor, renewed, gone bool) bool {
+	l.mux.Lock()
+	defer l.mux.Unlock()
+
+	if renewed {
+		desc.lastRenewAt = time.Now()
+	} else if !desc.stopped && (gone || time.Since(desc.lastRenewAt) >= DistributedLockLeaseTTLSeconds*time.Second) {
+		desc.stopped, desc.lost = true, true
+	}
+	return desc.lost
 }
 
 // renewLease gives up when the lease expires, even if the backend ignores ctx: from
@@ -248,8 +298,10 @@ func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgat
 // that stays until the backend returns, while Release with a live context releases it.
 // The backends of this package cancel the request with ctx and reject a late renewal of
 // a released lease: it has no holders or another UUID.
-func (l *DistributedLocker) renewLease(ctx context.Context, handle lockgate.LockHandle, lastRenewAt time.Time) error {
-	timeout := DistributedLockLeaseTTLSeconds*time.Second - time.Since(lastRenewAt)
+func (l *DistributedLocker) renewLease(ctx context.Context, handle lockgate.LockHandle, desc *LeaseRenewWorkerDescriptor) error {
+	l.mux.Lock()
+	timeout := DistributedLockLeaseTTLSeconds*time.Second - time.Since(desc.lastRenewAt)
+	l.mux.Unlock()
 	if timeout <= 0 {
 		// The lease has expired between two attempts. It can still be renewed if nobody
 		// has taken it.
@@ -281,7 +333,7 @@ func (l *DistributedLocker) renewLease(ctx context.Context, handle lockgate.Lock
 	}
 }
 
-func (l *DistributedLocker) isLeaseRenewWorkerActive(handle lockgate.LockHandle) bool {
+func (l *DistributedLocker) isLeaseRenewWorkerActive(handle lockgate.LockHandle, desc *LeaseRenewWorkerDescriptor) bool {
 	debug("(isLeaseRenewWorkerActive %q %q) before lock", handle.LockName, handle.UUID)
 	l.mux.Lock()
 	defer func() {
@@ -290,11 +342,12 @@ func (l *DistributedLocker) isLeaseRenewWorkerActive(handle lockgate.LockHandle)
 	}()
 	debug("(isLeaseRenewWorkerActive %q %q) after lock", handle.LockName, handle.UUID)
 
-	_, hasKey := l.leaseRenewWorkers[handle.UUID]
-	return hasKey
+	return !desc.stopped
 }
 
-func (l *DistributedLocker) stopLeaseRenewWorker(ctx context.Context, handle lockgate.LockHandle) error {
+// stopLeaseRenewWorker removes one holder and returns its worker. If it was the last
+// holder of that worker, it waits until the worker stops.
+func (l *DistributedLocker) stopLeaseRenewWorker(ctx context.Context, handle lockgate.LockHandle) (*LeaseRenewWorkerDescriptor, error) {
 	debug("(stopLeaseRenewWorker %q %q) before lock", handle.LockName, handle.UUID)
 	l.mux.Lock()
 	isLocked := true
@@ -308,28 +361,35 @@ func (l *DistributedLocker) stopLeaseRenewWorker(ctx context.Context, handle loc
 	defer unlockFunc()
 	debug("(stopLeaseRenewWorker %q %q) after lock", handle.LockName, handle.UUID)
 
-	if desc, hasKey := l.leaseRenewWorkers[handle.UUID]; !hasKey {
-		return fmt.Errorf("unknown id %q for lock %q", handle.UUID, handle.LockName)
-	} else {
-		desc.SharedLeaseCounter--
-		if desc.SharedLeaseCounter == 0 {
-			delete(l.leaseRenewWorkers, handle.UUID)
-			unlockFunc()
+	workers := l.leaseRenewWorkers[handle.UUID]
+	if len(workers) == 0 {
+		return nil, fmt.Errorf("unknown id %q for lock %q", handle.UUID, handle.LockName)
+	}
 
-			// The worker may have already exited on a lost lease: signal by close, never by send.
-			close(desc.DoneChan)
-			desc.cancel()
-			debug("(stopLeaseRenewWorker %q %q) after DoneChan close, waiting for worker to stop", handle.LockName, handle.UUID)
-			// The caller checks ctx: both channels may be ready.
-			select {
-			case <-desc.StoppedChan:
-				debug("(stopLeaseRenewWorker %q %q) worker stopped", handle.LockName, handle.UUID)
-			case <-ctx.Done():
-			}
+	desc := workers[0]
+	l.removeSharedHolder(handle, desc)
+	if desc.SharedLeaseCounter == 0 {
+		unlockFunc()
+
+		debug("(stopLeaseRenewWorker %q %q) waiting for worker to stop", handle.LockName, handle.UUID)
+		// The caller checks ctx: both channels may be ready.
+		select {
+		case <-desc.StoppedChan:
+			debug("(stopLeaseRenewWorker %q %q) worker stopped", handle.LockName, handle.UUID)
+		case <-ctx.Done():
 		}
 	}
 
-	return nil
+	return desc, nil
+}
+
+// withContextError adds the error of ctx, which is done, to the error of a request. If
+// ctx was cancelled with a cause, an HTTP client returns only that cause.
+func withContextError(ctx context.Context, err error) error {
+	if errors.Is(err, ctx.Err()) {
+		return err
+	}
+	return fmt.Errorf("%w (context: %w)", err, ctx.Err())
 }
 
 // sleep returns early when ctx is done: check ctx after it.
