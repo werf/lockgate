@@ -510,6 +510,46 @@ func TestDistributedLocker_LeaseLostWithoutRenewals(t *testing.T) {
 	}
 }
 
+// The process is paused for longer than the lease TTL and a renewal period. The next
+// tick reports the lease as lost without asking the backend to renew it.
+func TestDistributedLocker_LeaseLostAfterPause(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var lost int
+		backend := &stubBackend{renew: func(context.Context, int32) error { return nil }}
+		locker := NewDistributedLocker(backend)
+		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
+			OnLostLeaseFunc: func(lockgate.LockHandle) error {
+				lost++
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+
+		// A worker ignores its ticks while it is not registered.
+		locker.mux.Lock()
+		worker := locker.leaseRenewWorkers[handle.UUID]
+		delete(locker.leaseRenewWorkers, handle.UUID)
+		locker.mux.Unlock()
+		time.Sleep((DistributedLockLeaseTTLSeconds + DistributedLockLeaseRenewPeriodSeconds) * time.Second)
+		locker.mux.Lock()
+		locker.leaseRenewWorkers[handle.UUID] = worker
+		locker.mux.Unlock()
+
+		time.Sleep(DistributedLockLeaseRenewPeriodSeconds * time.Second)
+		if err := locker.Release(t.Context(), handle); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if n := backend.renewals.Load(); n != 0 {
+			t.Errorf("worker renewed the lease %d times, want 0", n)
+		}
+		if lost != 1 {
+			t.Errorf("lease reported as lost %d times, want 1", lost)
+		}
+	})
+}
+
 // A renewal aborted by Release does not report the lease as lost, whatever the
 // backend returns.
 func TestDistributedLocker_RenewalAbortedByRelease(t *testing.T) {
@@ -541,6 +581,54 @@ func TestDistributedLocker_RenewalAbortedByRelease(t *testing.T) {
 			})
 		})
 	}
+}
+
+// Release gives up on a renewal that does not respond and ignores its context. The
+// renewal reaches the store after the release: it must not bring the lease back.
+func TestDistributedLocker_LateRenewalDoesNotRestoreLease(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := optimistic_locking_store.NewInMemoryStore()
+		backend := NewOptimisticLockingStorageBasedBackend(store)
+		holder := mustAcquire(t, backend, AcquireOptions{})
+
+		// The renewal has read the lease and hangs while writing it.
+		unblock, renewed := make(chan struct{}), make(chan error, 1)
+		renewer := NewOptimisticLockingStorageBasedBackend(&hookStore{inner: store, beforeFirstPut: func() { <-unblock }})
+		locker := NewDistributedLocker(&stubBackend{
+			renew: func(ctx context.Context, _ int32) error {
+				err := renewer.RenewLease(context.WithoutCancel(ctx), holder)
+				renewed <- err
+				return err
+			},
+			release: func(ctx context.Context) error { return backend.Release(ctx, holder) },
+		})
+		acquiredAt := time.Now()
+		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+
+		// An acquirer queued before the renewal keeps the released lease in the store.
+		time.Sleep((DistributedLockLeaseRenewPeriodSeconds - 1) * time.Second)
+		mustWait(t, backend, AcquireOptions{AcquirerId: "waiter"})
+		time.Sleep(2 * time.Second)
+
+		if err := locker.Release(t.Context(), handle); err != nil {
+			t.Fatalf("release: %v", err)
+		}
+		if after, want := time.Since(acquiredAt), DistributedLockLeaseTTLSeconds*time.Second; after != want {
+			t.Errorf("Release returned %s after the acquire, want %s", after, want)
+		}
+		if lease := storedLease(t, store); lease.SharedHoldersCount != 0 {
+			t.Errorf("the released lease has a holder in the store: %+v", lease)
+		}
+
+		close(unblock)
+		if err := <-renewed; !IsErrNoExistingLockLeaseFound(err) {
+			t.Errorf("late renewal: %v; want %v", err, ErrNoExistingLockLeaseFound)
+		}
+		mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
+	})
 }
 
 // Renewals start once in a period although each of them takes some time. The one

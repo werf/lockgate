@@ -241,8 +241,13 @@ func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgat
 }
 
 // renewLease gives up when the lease expires, even if the backend ignores ctx: from
-// then on another process can take the lock. If only ctx is done, it waits for the
-// backend, so that Release does not overlap with a renewal.
+// then on another process can take the lock. Until then, if only ctx is done, it waits
+// for the backend, so that Release does not overlap with a renewal.
+//
+// After that a backend that ignores ctx may still be renewing the lease, in a goroutine
+// that stays until the backend returns, while Release with a live context releases it.
+// The backends of this package cancel the request with ctx and reject a late renewal of
+// a released lease: it has no holders or another UUID.
 func (l *DistributedLocker) renewLease(ctx context.Context, handle lockgate.LockHandle, lastRenewAt time.Time) error {
 	timeout := DistributedLockLeaseTTLSeconds*time.Second - time.Since(lastRenewAt)
 	if timeout <= 0 {
@@ -250,15 +255,28 @@ func (l *DistributedLocker) renewLease(ctx context.Context, handle lockgate.Lock
 		// has taken it.
 		timeout += DistributedLockLeaseRenewPeriodSeconds * time.Second
 	}
+	if timeout <= 0 {
+		// The process was paused: no time is left for an attempt.
+		return context.DeadlineExceeded
+	}
 	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
 
 	renewed := make(chan error, 1)
 	go func() { renewed <- l.Backend.RenewLease(ctx, handle) }()
 	select {
 	case err := <-renewed:
 		return err
-	case <-time.After(timeout):
+	case <-timer.C:
+	}
+
+	// Both channels may be ready: the result of the backend wins.
+	select {
+	case err := <-renewed:
+		return err
+	default:
 		return context.DeadlineExceeded
 	}
 }
