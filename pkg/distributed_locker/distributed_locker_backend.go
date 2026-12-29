@@ -1,6 +1,7 @@
 package distributed_locker
 
 import (
+	"context"
 	"errors"
 	"time"
 
@@ -44,9 +45,9 @@ func IsErrNoExistingLockLeaseFound(err error) bool {
 }
 
 type DistributedLockerBackend interface {
-	Acquire(lockName string, opts AcquireOptions) (lockgate.LockHandle, error)
-	RenewLease(handle lockgate.LockHandle) error
-	Release(handle lockgate.LockHandle) error
+	Acquire(ctx context.Context, lockName string, opts AcquireOptions) (lockgate.LockHandle, error)
+	RenewLease(ctx context.Context, handle lockgate.LockHandle) error
+	Release(ctx context.Context, handle lockgate.LockHandle) error
 }
 
 type AcquireOptions struct {

@@ -28,10 +28,10 @@ func NewKubernetesResourceAnnotationsStore(kubernetesInterface dynamic.Interface
 	}
 }
 
-func (store *KubernetesResourceAnnotationsStore) GetValue(key string) (*Value, error) {
+func (store *KubernetesResourceAnnotationsStore) GetValue(ctx context.Context, key string) (*Value, error) {
 	debug("KubernetesResourceAnnotationsStore.GetValue by key %q", key)
 
-	if obj, err := store.getResource(); err != nil {
+	if obj, err := store.getResource(ctx); err != nil {
 		return nil, err
 	} else {
 		value := &Value{
@@ -45,7 +45,7 @@ func (store *KubernetesResourceAnnotationsStore) GetValue(key string) (*Value, e
 	}
 }
 
-func (store *KubernetesResourceAnnotationsStore) PutValue(key string, value *Value) error {
+func (store *KubernetesResourceAnnotationsStore) PutValue(ctx context.Context, key string, value *Value) error {
 	debug("KubernetesResourceAnnotationsStore.PutValue %s %#v", key, value)
 
 	obj := value.metadata.(*unstructured.Unstructured)
@@ -65,7 +65,7 @@ func (store *KubernetesResourceAnnotationsStore) PutValue(key string, value *Val
 
 	debug("KubernetesResourceAnnotationsStore.PutValue annots=%#v", obj.GetAnnotations())
 
-	if _, err := store.updateResource(obj); isOptimisticLockingError(err) {
+	if _, err := store.updateResource(ctx, obj); isOptimisticLockingError(err) {
 		return ErrRecordVersionChanged
 	} else if err != nil {
 		return err
@@ -73,36 +73,36 @@ func (store *KubernetesResourceAnnotationsStore) PutValue(key string, value *Val
 	return nil
 }
 
-func (store *KubernetesResourceAnnotationsStore) getResource() (*unstructured.Unstructured, error) {
+func (store *KubernetesResourceAnnotationsStore) getResource(ctx context.Context) (*unstructured.Unstructured, error) {
 	var err error
 	var obj *unstructured.Unstructured
 
 	if store.Namespace == "" {
-		obj, err = store.KubernetesInterface.Resource(store.GVR).Get(context.Background(), store.ResourceName, metav1.GetOptions{})
+		obj, err = store.KubernetesInterface.Resource(store.GVR).Get(ctx, store.ResourceName, metav1.GetOptions{})
 	} else {
-		obj, err = store.KubernetesInterface.Resource(store.GVR).Namespace(store.Namespace).Get(context.Background(), store.ResourceName, metav1.GetOptions{})
+		obj, err = store.KubernetesInterface.Resource(store.GVR).Namespace(store.Namespace).Get(ctx, store.ResourceName, metav1.GetOptions{})
 	}
 
 	if err != nil {
-		return obj, fmt.Errorf("cannot get %s by name %q: %s", store.GVR.String(), store.ResourceName, err)
+		return obj, fmt.Errorf("cannot get %s by name %q: %w", store.GVR.String(), store.ResourceName, err)
 	}
 	return obj, err
 }
 
-func (store *KubernetesResourceAnnotationsStore) updateResource(obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
+func (store *KubernetesResourceAnnotationsStore) updateResource(ctx context.Context, obj *unstructured.Unstructured) (*unstructured.Unstructured, error) {
 	var err error
 	var newObj *unstructured.Unstructured
 
 	if store.Namespace == "" {
-		newObj, err = store.KubernetesInterface.Resource(store.GVR).Update(context.Background(), obj, metav1.UpdateOptions{})
+		newObj, err = store.KubernetesInterface.Resource(store.GVR).Update(ctx, obj, metav1.UpdateOptions{})
 	} else {
-		newObj, err = store.KubernetesInterface.Resource(store.GVR).Namespace(store.Namespace).Update(context.Background(), obj, metav1.UpdateOptions{})
+		newObj, err = store.KubernetesInterface.Resource(store.GVR).Namespace(store.Namespace).Update(ctx, obj, metav1.UpdateOptions{})
 	}
 
 	if errors.IsAlreadyExists(err) || err == nil {
 		return newObj, err
 	} else {
-		return newObj, fmt.Errorf("cannot update %s by name %s: %s", store.GVR.String(), store.ResourceName, err)
+		return newObj, fmt.Errorf("cannot update %s by name %s: %w", store.GVR.String(), store.ResourceName, err)
 	}
 }
 

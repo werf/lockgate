@@ -1,6 +1,7 @@
 package file_locker
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -53,7 +54,7 @@ func (l *FileLocker) getAndRemoveLock(lockHandle lockgate.LockHandle) file_lock.
 	return nil
 }
 
-func (l *FileLocker) Acquire(lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
+func (l *FileLocker) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
 	lockHandle := lockgate.LockHandle{
 		UUID:     uuid.New().String(),
 		LockName: lockName,
@@ -72,11 +73,11 @@ func (l *FileLocker) Acquire(lockName string, opts lockgate.AcquireOptions) (boo
 		acquired, err := lock.TryLock(opts.Shared)
 		return acquired, lockHandle, err
 	} else {
-		return true, lockHandle, lock.Lock(opts.Timeout, opts.Shared, wrappedOnWaitFunc)
+		return true, lockHandle, lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc)
 	}
 }
 
-func (l *FileLocker) Release(lockHandle lockgate.LockHandle) error {
+func (l *FileLocker) Release(_ context.Context, lockHandle lockgate.LockHandle) error {
 	if lock := l.getAndRemoveLock(lockHandle); lock == nil {
 		return fmt.Errorf("unknown id %q for lock %q", lockHandle.UUID, lockHandle.LockName)
 	} else {

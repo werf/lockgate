@@ -124,14 +124,20 @@ func (locker *fileLocker) pollLock() error {
 		}
 	}()
 
-	if locker.Timeout == 0 {
-		return <-flockRes
+	// Without a timeout the channel stays nil and never fires.
+	var timeout <-chan time.Time
+	if locker.Timeout != 0 {
+		timeout = time.After(locker.Timeout)
 	}
 
+	var waitErr error
 	select {
 	case err := <-flockRes:
 		return err
-	case <-time.After(locker.Timeout):
+	case <-timeout:
+		waitErr = fmt.Errorf("%q file lock timeout %s expired", locker.FileLock.LockFilePath(), locker.Timeout)
+	case <-locker.Ctx.Done():
+		waitErr = fmt.Errorf("wait for %q file lock: %w", locker.FileLock.LockFilePath(), locker.Ctx.Err())
 	}
 
 	cancelPoll <- true
@@ -143,13 +149,13 @@ func (locker *fileLocker) pollLock() error {
 	case err := <-flockRes:
 		if err == nil {
 			if err := locker.lockHandler.Unlock(); err != nil {
-				return fmt.Errorf("error unlocking %q acquired right at the lock timeout expiration: %s", locker.FileLock.LockFilePath(), err)
+				return fmt.Errorf("error unlocking %q acquired right at the lock timeout expiration or cancellation: %w", locker.FileLock.LockFilePath(), err)
 			}
 		}
 	default:
 	}
 
-	return fmt.Errorf("%q file lock timeout %s expired", locker.FileLock.LockFilePath(), locker.Timeout)
+	return waitErr
 }
 
 func (locker *fileLocker) Unlock() error {

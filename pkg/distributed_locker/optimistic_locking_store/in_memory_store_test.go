@@ -8,13 +8,13 @@ func TestInMemoryStore_GetValueReturnsCopy(t *testing.T) {
 	store := NewInMemoryStore()
 
 	for _, name := range []string{"new record", "existing record"} {
-		value, err := store.GetValue("key")
+		value, err := store.GetValue(t.Context(), "key")
 		if err != nil {
 			t.Fatalf("%s: get: %v", name, err)
 		}
 		value.Data = "uncommitted"
 
-		stored, err := store.GetValue("key")
+		stored, err := store.GetValue(t.Context(), "key")
 		if err != nil {
 			t.Fatalf("%s: get: %v", name, err)
 		}

@@ -1,6 +1,8 @@
 package file_lock
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"sync"
 	"testing"
@@ -50,7 +52,7 @@ func TestPollLock_TimeoutBoundaryDoesNotDeadlock(t *testing.T) {
 			timeout := pollTick + time.Duration(w)*timeoutStep
 			done := make(chan error, 1)
 			go func() {
-				done <- waiter.Lock(timeout, false, nil)
+				done <- waiter.Lock(t.Context(), timeout, false, nil)
 			}()
 
 			wg.Add(1)
@@ -98,5 +100,29 @@ func TestPollLock_TimeoutBoundaryDoesNotDeadlock(t *testing.T) {
 		if t.Failed() {
 			t.FailNow()
 		}
+	}
+}
+
+// Without a timeout only the context bounds the wait for a held lock.
+func TestPollLock_ReturnsWhenContextIsDone(t *testing.T) {
+	dir := t.TempDir()
+	holder, waiter := NewFileLock("held", dir), NewFileLock("held", dir)
+	if locked, err := holder.TryLock(false); err != nil || !locked {
+		t.Fatalf("setup lock failed: locked=%v err=%v", locked, err)
+	}
+	defer holder.Unlock()
+
+	ctx, cancel := context.WithCancel(t.Context())
+	time.AfterFunc(100*time.Millisecond, cancel)
+	done := make(chan error, 1)
+	go func() { done <- waiter.Lock(ctx, 0, false, nil) }()
+
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Lock: %v; want %v", err, context.Canceled)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Lock did not return after its context was cancelled")
 	}
 }

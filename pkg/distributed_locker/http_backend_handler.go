@@ -36,7 +36,7 @@ func (handler *HttpBackendHandler) handleAcquire(w http.ResponseWriter, r *http.
 	var response AcquireResponse
 	util.HandleHttpRequest(w, r, &request, &response, func() {
 		debug("HttpBackendHandler.Acquire -- request %#v", request)
-		response.LockHandle, response.Err.Error = handler.Backend.Acquire(request.LockName, request.Opts)
+		response.LockHandle, response.Err.Error = handler.Backend.Acquire(r.Context(), request.LockName, request.Opts)
 		debug("HttpBackendHandler.Acquire -- response %#v, err %q", response, response.Err)
 	})
 }
@@ -46,7 +46,7 @@ func (handler *HttpBackendHandler) handleRenewLease(w http.ResponseWriter, r *ht
 	var response RenewLeaseResponse
 	util.HandleHttpRequest(w, r, &request, &response, func() {
 		debug("HttpBackendHandler.RenewLease -- request %#v", request)
-		response.Err.Error = handler.Backend.RenewLease(request.LockHandle)
+		response.Err.Error = handler.Backend.RenewLease(r.Context(), request.LockHandle)
 		debug("HttpBackendHandler.RenewLease -- response %#v, err %q", response, response.Err)
 	})
 }
@@ -56,7 +56,7 @@ func (handler *HttpBackendHandler) handleRelease(w http.ResponseWriter, r *http.
 	var response ReleaseResponse
 	util.HandleHttpRequest(w, r, &request, &response, func() {
 		debug("HttpBackendHandler.Release -- request %#v", request)
-		response.Err.Error = handler.Backend.Release(request.LockHandle)
+		response.Err.Error = handler.Backend.Release(r.Context(), request.LockHandle)
 		debug("HttpBackendHandler.Release -- response %#v err=%q", response, response.Err)
 	})
 }

@@ -1,24 +1,28 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
 
 	"github.com/werf/kubedog/pkg/kube"
 	"github.com/werf/lockgate"
+	"github.com/werf/lockgate/pkg/file_locker"
 )
 
 func do() error {
+	ctx := context.Background()
+
 	if err := kube.Init(kube.InitOptions{}); err != nil {
 		return fmt.Errorf("cannot initialize kube: %s", err)
 	}
 
-	if locker, err := lockgate.NewFileLocker("/tmp/locks"); err != nil {
+	if locker, err := file_locker.NewFileLocker("/tmp/locks"); err != nil {
 		return fmt.Errorf("init error: %s", err)
 	} else {
-		if _, lock, err := locker.Acquire("mylock", lockgate.AcquireOptions{
-			OnWaitFunc: func(_ lockgate.LockHandle, doWait func() error) error {
+		if _, lock, err := locker.Acquire(ctx, "mylock", lockgate.AcquireOptions{
+			OnWaitFunc: func(_ string, doWait func() error) error {
 				fmt.Printf("WAITING!\n")
 				defer fmt.Printf("DONE!")
 				return doWait()
@@ -26,7 +30,7 @@ func do() error {
 		}); err != nil {
 			return fmt.Errorf("acquire mylock error: %s", err)
 		} else {
-			defer locker.Release(lock)
+			defer locker.Release(ctx, lock)
 		}
 	}
 

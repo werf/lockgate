@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"time"
@@ -9,14 +10,17 @@ import (
 
 	"github.com/werf/kubedog/pkg/kube"
 	"github.com/werf/lockgate"
+	"github.com/werf/lockgate/pkg/distributed_locker"
 )
 
 func do() error {
+	ctx := context.Background()
+
 	if err := kube.Init(kube.InitOptions{}); err != nil {
 		return fmt.Errorf("cannot initialize kube: %s", err)
 	}
 
-	locker := lockgate.NewKubernetesLocker(
+	locker := distributed_locker.NewKubernetesLocker(
 		kube.DynamicClient, schema.GroupVersionResource{
 			Group:    "",
 			Version:  "v1",
@@ -24,7 +28,7 @@ func do() error {
 		}, "mycm", "myns",
 	)
 
-	if _, lock, err := locker.Acquire("mylock", lockgate.AcquireOptions{}); err != nil {
+	if _, lock, err := locker.Acquire(ctx, "mylock", lockgate.AcquireOptions{}); err != nil {
 		return fmt.Errorf("acquire mylock error: %s", err)
 	} else {
 		fmt.Printf("ACQUIRED %#v!\n", lock)
@@ -32,7 +36,7 @@ func do() error {
 			time.Sleep(1 * time.Second)
 			fmt.Printf("%d\n", i)
 		}
-		if err := locker.Release(lock); err != nil {
+		if err := locker.Release(ctx, lock); err != nil {
 			return fmt.Errorf("release mylock error: %s", err)
 		}
 	}

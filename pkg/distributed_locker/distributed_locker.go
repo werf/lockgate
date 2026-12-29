@@ -1,6 +1,7 @@
 package distributed_locker
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -20,6 +21,8 @@ type LeaseRenewWorkerDescriptor struct {
 	DoneChan           chan struct{}
 	StoppedChan        chan struct{}
 	SharedLeaseCounter int64
+
+	cancel context.CancelFunc
 }
 
 func NewDistributedLocker(backend DistributedLockerBackend) *DistributedLocker {
@@ -29,12 +32,12 @@ func NewDistributedLocker(backend DistributedLockerBackend) *DistributedLocker {
 	}
 }
 
-func (l *DistributedLocker) Acquire(lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
+func (l *DistributedLocker) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
 	debug("(acquire %q) opts=%#v", lockName, opts)
-	return l.acquire(lockName, opts, true, time.Now())
+	return l.acquire(ctx, lockName, opts, true, time.Now())
 }
 
-func (l *DistributedLocker) HoldLease(lockName string, uuid string) {
+func (l *DistributedLocker) HoldLease(ctx context.Context, lockName string, uuid string) {
 	debug("(hold %q) uuid=%s", lockName, uuid)
 	lockHandle := lockgate.LockHandle{UUID: uuid, LockName: lockName}
 	done := make(chan struct{})
@@ -55,6 +58,11 @@ func (l *DistributedLocker) HoldLease(lockName string, uuid string) {
 		case <-done:
 			debug("done holding lease")
 			return
+		case <-ctx.Done():
+			debug("(hold %q) uuid=%s stop: %s", lockName, uuid, ctx.Err())
+			// With ctx done this tells the worker to stop without waiting for it.
+			_ = l.stopLeaseRenewWorker(ctx, lockHandle)
+			return
 		case <-ticker.C:
 			if !l.isLeaseRenewWorkerActive(lockHandle) {
 				return
@@ -63,15 +71,19 @@ func (l *DistributedLocker) HoldLease(lockName string, uuid string) {
 	}
 }
 
-func (l *DistributedLocker) acquire(lockName string, opts lockgate.AcquireOptions, shouldCallOnWait bool, startedAcquireAt time.Time) (bool, lockgate.LockHandle, error) {
+func (l *DistributedLocker) acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions, shouldCallOnWait bool, startedAcquireAt time.Time) (bool, lockgate.LockHandle, error) {
 RETRY_ACQUIRE:
+	if err := ctx.Err(); err != nil {
+		return false, lockgate.LockHandle{}, fmt.Errorf("acquire lock %q: %w", lockName, err)
+	}
+
 	if opts.Timeout != 0 {
 		if time.Now().After(startedAcquireAt.Add(opts.Timeout)) {
 			return false, lockgate.LockHandle{}, fmt.Errorf("timeout")
 		}
 	}
 
-	if lockHandle, err := l.Backend.Acquire(lockName, AcquireOptions{Shared: opts.Shared, AcquirerId: opts.AcquirerId}); IsErrShouldWait(err) {
+	if lockHandle, err := l.Backend.Acquire(ctx, lockName, AcquireOptions{Shared: opts.Shared, AcquirerId: opts.AcquirerId}); IsErrShouldWait(err) {
 		if opts.NonBlocking {
 			debug("(acquire %q) non blocking acquire done: lock not taken!", lockName)
 			return false, lockgate.LockHandle{}, nil
@@ -86,8 +98,8 @@ RETRY_ACQUIRE:
 			var acquireErr error
 
 			if err := opts.OnWaitFunc(lockName, func() error {
-				time.Sleep(DistributedLockPollRetryPeriodSeconds * time.Second)
-				acquireLocked, acquireHandle, acquireErr = l.acquire(lockName, opts, false, startedAcquireAt)
+				sleep(ctx, DistributedLockPollRetryPeriodSeconds*time.Second)
+				acquireLocked, acquireHandle, acquireErr = l.acquire(ctx, lockName, opts, false, startedAcquireAt)
 				return acquireErr
 			}); err != nil {
 				return acquireLocked, acquireHandle, err
@@ -95,7 +107,7 @@ RETRY_ACQUIRE:
 
 			return acquireLocked, acquireHandle, acquireErr
 		} else {
-			time.Sleep(DistributedLockPollRetryPeriodSeconds * time.Second)
+			sleep(ctx, DistributedLockPollRetryPeriodSeconds*time.Second)
 			goto RETRY_ACQUIRE
 		}
 	} else if err != nil {
@@ -106,17 +118,17 @@ RETRY_ACQUIRE:
 	}
 }
 
-func (l *DistributedLocker) Release(handle lockgate.LockHandle) error {
+func (l *DistributedLocker) Release(ctx context.Context, handle lockgate.LockHandle) error {
 	debug("(release lock %q) %#v", handle.LockName, handle)
-	return l.release(handle)
+	return l.release(ctx, handle)
 }
 
-func (l *DistributedLocker) release(handle lockgate.LockHandle) error {
-	if err := l.stopLeaseRenewWorker(handle); err != nil {
+func (l *DistributedLocker) release(ctx context.Context, handle lockgate.LockHandle) error {
+	if err := l.stopLeaseRenewWorker(ctx, handle); err != nil {
 		return err
 	}
 
-	if err := l.Backend.Release(handle); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+	if err := l.Backend.Release(ctx, handle); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
 		// TODO: maybe should call OnLostLease handler func
 		// TODO: which should be saved
 		return err
@@ -137,26 +149,32 @@ func (l *DistributedLocker) runLeaseRenewWorker(handle lockgate.LockHandle, opts
 	debug("(runLeaseRenewWorker %q %q) after lock", handle.LockName, handle.UUID)
 
 	if desc, hasKey := l.leaseRenewWorkers[handle.UUID]; !hasKey {
+		// Not the context of the acquirer: the lease is renewed until Release.
+		ctx, cancel := context.WithCancel(context.Background())
 		desc := &LeaseRenewWorkerDescriptor{
 			DoneChan:           make(chan struct{}),
 			StoppedChan:        make(chan struct{}),
 			SharedLeaseCounter: 1,
+			cancel:             cancel,
 		}
 		l.leaseRenewWorkers[handle.UUID] = desc
 		go func() {
+			defer cancel()
 			defer close(desc.StoppedChan)
-			l.leaseRenewWorker(handle, opts, desc.DoneChan)
+			l.leaseRenewWorker(ctx, handle, opts, desc.DoneChan)
 		}()
 	} else {
 		desc.SharedLeaseCounter++
 	}
 }
 
-func (l *DistributedLocker) leaseRenewWorker(handle lockgate.LockHandle, opts lockgate.AcquireOptions, doneChan chan struct{}) {
+func (l *DistributedLocker) leaseRenewWorker(ctx context.Context, handle lockgate.LockHandle, opts lockgate.AcquireOptions, doneChan chan struct{}) {
+	// The lease counts as just renewed. Taken before the ticker starts: otherwise the
+	// throttling below would skip the first tick.
+	lastRenewAt := time.Now()
+
 	ticker := time.NewTicker(DistributedLockLeaseRenewPeriodSeconds * time.Second)
 	defer ticker.Stop()
-
-	var lastRenewAt time.Time
 
 	for {
 		select {
@@ -176,7 +194,20 @@ func (l *DistributedLocker) leaseRenewWorker(handle lockgate.LockHandle, opts lo
 
 			debug("(leaseRenewWorker %q %q) do lease renew", handle.LockName, handle.UUID)
 
-			if err := l.Backend.RenewLease(handle); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+			err := l.Backend.RenewLease(ctx, handle)
+			lost := IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err)
+			if err == nil {
+				lastRenewAt = time.Now()
+			} else if !lost {
+				// Aborted by stopLeaseRenewWorker: neither a lock server error nor a lost lease.
+				if ctx.Err() != nil {
+					return
+				}
+				fmt.Fprintf(os.Stderr, "ERROR: lock server respond with an error: %s\n", err)
+				lost = time.Since(lastRenewAt) >= DistributedLockLeaseTTLSeconds*time.Second
+			}
+
+			if lost {
 				fmt.Fprintf(os.Stderr, "ERROR: lost lease %s for lock %q\n", handle.UUID, handle.LockName)
 				if opts.OnLostLeaseFunc != nil {
 					if err := opts.OnLostLeaseFunc(handle); err != nil {
@@ -184,10 +215,6 @@ func (l *DistributedLocker) leaseRenewWorker(handle lockgate.LockHandle, opts lo
 					}
 				}
 				return
-			} else if err != nil {
-				fmt.Fprintf(os.Stderr, "ERROR: lock server respond with an error: %s\n", err)
-			} else {
-				lastRenewAt = time.Now()
 			}
 
 		case <-doneChan:
@@ -210,7 +237,7 @@ func (l *DistributedLocker) isLeaseRenewWorkerActive(handle lockgate.LockHandle)
 	return hasKey
 }
 
-func (l *DistributedLocker) stopLeaseRenewWorker(handle lockgate.LockHandle) error {
+func (l *DistributedLocker) stopLeaseRenewWorker(ctx context.Context, handle lockgate.LockHandle) error {
 	debug("(stopLeaseRenewWorker %q %q) before lock", handle.LockName, handle.UUID)
 	l.mux.Lock()
 	isLocked := true
@@ -234,11 +261,24 @@ func (l *DistributedLocker) stopLeaseRenewWorker(handle lockgate.LockHandle) err
 
 			// The worker may have already exited on a lost lease: signal by close, never by send.
 			close(desc.DoneChan)
+			desc.cancel()
 			debug("(stopLeaseRenewWorker %q %q) after DoneChan close, waiting for worker to stop", handle.LockName, handle.UUID)
-			<-desc.StoppedChan
+			select {
+			case <-desc.StoppedChan:
+			case <-ctx.Done():
+				return fmt.Errorf("stop lease renew worker for lock %q: %w", handle.LockName, ctx.Err())
+			}
 			debug("(stopLeaseRenewWorker %q %q) worker stopped", handle.LockName, handle.UUID)
 		}
 	}
 
 	return nil
+}
+
+// sleep returns early when ctx is done: check ctx after it.
+func sleep(ctx context.Context, d time.Duration) {
+	select {
+	case <-ctx.Done():
+	case <-time.After(d):
+	}
 }

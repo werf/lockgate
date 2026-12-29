@@ -1,6 +1,10 @@
 package distributed_locker
 
 import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http/httptest"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -17,7 +21,7 @@ func TestDistributedLocker_ReleaseAfterLostLeaseReturns(t *testing.T) {
 	locker := NewDistributedLocker(backend)
 
 	lost := make(chan struct{})
-	_, handle, err := locker.Acquire(testLockName, lockgate.AcquireOptions{
+	_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
 		OnLostLeaseFunc: func(lockgate.LockHandle) error {
 			close(lost)
 			return nil
@@ -37,7 +41,7 @@ func TestDistributedLocker_ReleaseAfterLostLeaseReturns(t *testing.T) {
 	}
 
 	released := make(chan error, 1)
-	go func() { released <- locker.Release(handle) }()
+	go func() { released <- locker.Release(t.Context(), handle) }()
 
 	select {
 	case err := <-released:
@@ -58,18 +62,18 @@ type blockingRenewBackend struct {
 	releasedInRenewal atomic.Bool
 }
 
-func (b *blockingRenewBackend) Acquire(lockName string, _ AcquireOptions) (lockgate.LockHandle, error) {
+func (b *blockingRenewBackend) Acquire(_ context.Context, lockName string, _ AcquireOptions) (lockgate.LockHandle, error) {
 	return lockgate.LockHandle{UUID: "uuid", LockName: lockName}, nil
 }
 
-func (b *blockingRenewBackend) RenewLease(lockgate.LockHandle) error {
+func (b *blockingRenewBackend) RenewLease(context.Context, lockgate.LockHandle) error {
 	close(b.renewing)
 	<-b.unblock
 	b.renewed.Store(true)
 	return nil
 }
 
-func (b *blockingRenewBackend) Release(lockgate.LockHandle) error {
+func (b *blockingRenewBackend) Release(context.Context, lockgate.LockHandle) error {
 	if !b.renewed.Load() {
 		b.releasedInRenewal.Store(true)
 	}
@@ -82,7 +86,7 @@ func TestDistributedLocker_ReleaseWaitsForInFlightRenewal(t *testing.T) {
 	backend := &blockingRenewBackend{renewing: make(chan struct{}), unblock: make(chan struct{})}
 	locker := NewDistributedLocker(backend)
 
-	_, handle, err := locker.Acquire(testLockName, lockgate.AcquireOptions{})
+	_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
@@ -94,7 +98,7 @@ func TestDistributedLocker_ReleaseWaitsForInFlightRenewal(t *testing.T) {
 	}
 
 	released := make(chan error, 1)
-	go func() { released <- locker.Release(handle) }()
+	go func() { released <- locker.Release(t.Context(), handle) }()
 
 	select {
 	case err := <-released:
@@ -122,7 +126,7 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 	backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
 	holder, other := NewDistributedLocker(backend), NewDistributedLocker(backend)
 
-	_, handle, err := holder.Acquire(testLockName, lockgate.AcquireOptions{})
+	_, handle, err := holder.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
 	if err != nil {
 		t.Fatalf("acquire: %v", err)
 	}
@@ -132,7 +136,7 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 	}
 	results := make(chan result, 1)
 	go func() {
-		acquired, _, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true})
+		acquired, _, err := other.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{NonBlocking: true})
 		results <- result{acquired, err}
 	}()
 	select {
@@ -144,14 +148,14 @@ func TestDistributedLocker_NonBlockingAcquireOfHeldLock(t *testing.T) {
 		t.Fatal("non-blocking acquire of a held lock did not return")
 	}
 
-	if err := holder.Release(handle); err != nil {
+	if err := holder.Release(t.Context(), handle); err != nil {
 		t.Fatalf("release: %v", err)
 	}
-	acquired, handle, err := other.Acquire(testLockName, lockgate.AcquireOptions{NonBlocking: true})
+	acquired, handle, err := other.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{NonBlocking: true})
 	if !acquired || err != nil {
 		t.Fatalf("got acquired %t, err %v; want the released lock taken", acquired, err)
 	}
-	if err := other.Release(handle); err != nil {
+	if err := other.Release(t.Context(), handle); err != nil {
 		t.Fatalf("release: %v", err)
 	}
 }
@@ -168,7 +172,7 @@ func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
 		held := make(chan struct{})
 		go func() {
 			defer close(held)
-			NewDistributedLocker(backend).HoldLease(testLockName, holder.UUID)
+			NewDistributedLocker(backend).HoldLease(t.Context(), testLockName, holder.UUID)
 		}()
 
 		// Past several TTLs, between two renewals.
@@ -178,11 +182,11 @@ func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
 			t.Fatal("HoldLease returned before the lease was released")
 		default:
 		}
-		if handle, err := backend.Acquire(testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
+		if handle, err := backend.Acquire(t.Context(), testLockName, AcquireOptions{AcquirerId: "waiter"}); !IsErrShouldWait(err) {
 			t.Fatalf("waiter got handle %+v, err %v; want %q", handle, err, ErrShouldWait)
 		}
 
-		if err := backend.Release(holder); err != nil {
+		if err := backend.Release(t.Context(), holder); err != nil {
 			t.Fatalf("release: %v", err)
 		}
 		time.Sleep(DistributedLockLeaseRenewPeriodSeconds * time.Second)
@@ -194,4 +198,223 @@ func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
 		}
 		mustAcquire(t, backend, AcquireOptions{AcquirerId: "waiter"})
 	})
+}
+
+// HoldLease returns when its context is done and stops renewing the lease, so
+// that the lease expires.
+func TestDistributedLocker_HoldLeaseStopsWhenContextIsDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+		holder := mustAcquire(t, backend, AcquireOptions{})
+
+		const holdFor = 2 * DistributedLockLeaseTTLSeconds * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), holdFor)
+		defer cancel()
+		started := time.Now()
+		NewDistributedLocker(backend).HoldLease(ctx, testLockName, holder.UUID)
+		if held := time.Since(started); held != holdFor {
+			t.Fatalf("HoldLease returned after %s, want %s", held, holdFor)
+		}
+		mustWait(t, backend, AcquireOptions{})
+
+		time.Sleep((DistributedLockLeaseTTLSeconds + 1) * time.Second)
+		mustAcquire(t, backend, AcquireOptions{})
+	})
+}
+
+// stubBackend answers Acquire with acquireErr and the n-th RenewLease with renew.
+type stubBackend struct {
+	acquireErr error
+	renew      func(ctx context.Context, n int32) error
+
+	acquires atomic.Int32
+	renewals atomic.Int32
+}
+
+func (b *stubBackend) Acquire(_ context.Context, lockName string, _ AcquireOptions) (lockgate.LockHandle, error) {
+	b.acquires.Add(1)
+	return lockgate.LockHandle{UUID: "uuid", LockName: lockName}, b.acquireErr
+}
+
+func (b *stubBackend) RenewLease(ctx context.Context, _ lockgate.LockHandle) error {
+	return b.renew(ctx, b.renewals.Add(1))
+}
+
+func (b *stubBackend) Release(context.Context, lockgate.LockHandle) error {
+	return nil
+}
+
+// Acquire with a context that is already done does not reach the backend.
+func TestDistributedLocker_AcquireWithCancelledContext(t *testing.T) {
+	backend := &stubBackend{acquireErr: ErrShouldWait}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+
+	acquired, _, err := NewDistributedLocker(backend).Acquire(ctx, testLockName, lockgate.AcquireOptions{})
+	if acquired || !errors.Is(err, context.Canceled) {
+		t.Fatalf("got acquired %t, err %v; want %v", acquired, err, context.Canceled)
+	}
+	if n := backend.acquires.Load(); n != 0 {
+		t.Fatalf("Acquire reached the backend %d times, want 0", n)
+	}
+}
+
+// Acquire of a held lock waits until the lock is released or the context is
+// done, whichever comes first. The acquired lock outlives the context.
+func TestDistributedLocker_AcquireWaitsUntilContextIsDone(t *testing.T) {
+	const never = time.Minute
+	for _, tc := range []struct {
+		name                      string
+		cancel, deadline, release time.Duration
+		wantWait                  time.Duration
+		wantErr                   error
+	}{
+		{name: "cancelled", cancel: time.Second, deadline: never, release: never, wantWait: time.Second, wantErr: context.Canceled},
+		{name: "deadline before the release", cancel: never, deadline: 3 * time.Second, release: 5 * time.Second, wantWait: 3 * time.Second, wantErr: context.DeadlineExceeded},
+		{name: "release before the deadline", cancel: never, deadline: 5 * time.Second, release: 3 * time.Second, wantWait: 2 * DistributedLockPollRetryPeriodSeconds * time.Second},
+	} {
+		for _, onWait := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s, OnWaitFunc %t", tc.name, onWait), func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+					holder := mustAcquire(t, backend, AcquireOptions{})
+					time.AfterFunc(tc.release, func() {
+						if err := backend.Release(t.Context(), holder); err != nil {
+							t.Errorf("release by the holder: %v", err)
+						}
+					})
+					ctx, cancel := context.WithTimeout(t.Context(), tc.deadline)
+					defer cancel()
+					time.AfterFunc(tc.cancel, cancel)
+					var opts lockgate.AcquireOptions
+					if onWait {
+						opts.OnWaitFunc = func(_ string, doWait func() error) error { return doWait() }
+					}
+
+					locker := NewDistributedLocker(backend)
+					started := time.Now()
+					acquired, handle, err := locker.Acquire(ctx, testLockName, opts)
+					if waited := time.Since(started); waited != tc.wantWait {
+						t.Errorf("Acquire returned after %s, want %s", waited, tc.wantWait)
+					}
+					if acquired != (tc.wantErr == nil) || !errors.Is(err, tc.wantErr) {
+						t.Fatalf("got acquired %t, err %v; want err %v", acquired, err, tc.wantErr)
+					}
+					if !acquired {
+						return
+					}
+
+					cancel()
+					time.Sleep(2 * DistributedLockLeaseTTLSeconds * time.Second)
+					mustWait(t, backend, AcquireOptions{})
+					if err := locker.Release(t.Context(), handle); err != nil {
+						t.Fatalf("release: %v", err)
+					}
+				})
+			})
+		}
+	}
+}
+
+// Release returns when its context is done although the renewal in flight does
+// not stop. It must not release the lease during that renewal.
+func TestDistributedLocker_ReleaseReturnsWhenContextIsDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := &blockingRenewBackend{renewing: make(chan struct{}), unblock: make(chan struct{})}
+		defer close(backend.unblock)
+		locker := NewDistributedLocker(backend)
+		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
+		if err != nil {
+			t.Fatalf("acquire: %v", err)
+		}
+		<-backend.renewing
+
+		ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+		defer cancel()
+		if err := locker.Release(ctx, handle); !errors.Is(err, context.DeadlineExceeded) {
+			t.Fatalf("release: %v; want %v", err, context.DeadlineExceeded)
+		}
+		if backend.releasedInRenewal.Load() {
+			t.Fatal("lease released in the backend while a renewal was in flight")
+		}
+	})
+}
+
+// Failed renewals lose the lease only when they last for longer than its TTL. The
+// loss is reported once and stops the worker. Release returns in any case.
+func TestDistributedLocker_RenewalErrors(t *testing.T) {
+	errUnavailable := errors.New("store unavailable")
+	for _, tc := range []struct {
+		name         string
+		renew        func(ctx context.Context, n int32) error
+		wantRenewals int32
+		wantLost     int32
+	}{
+		{name: "success before the TTL ends", wantRenewals: 16, renew: func(_ context.Context, n int32) error {
+			// Errors come 3, 6 and 9 seconds after every success.
+			if n%4 != 0 {
+				return errUnavailable
+			}
+			return nil
+		}},
+		{name: "errors past the TTL", wantRenewals: 4, wantLost: 1, renew: func(context.Context, int32) error {
+			return errUnavailable
+		}},
+		{name: "renewal aborted by Release", wantRenewals: 1, renew: func(ctx context.Context, _ int32) error {
+			<-ctx.Done()
+			return ctx.Err()
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				var lost atomic.Int32
+				backend := &stubBackend{renew: tc.renew}
+				locker := NewDistributedLocker(backend)
+				_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
+					OnLostLeaseFunc: func(lockgate.LockHandle) error {
+						lost.Add(1)
+						return nil
+					},
+				})
+				if err != nil {
+					t.Fatalf("acquire: %v", err)
+				}
+
+				time.Sleep(5 * DistributedLockLeaseTTLSeconds * time.Second)
+				if err := locker.Release(t.Context(), handle); err != nil {
+					t.Fatalf("release: %v", err)
+				}
+				if n := backend.renewals.Load(); n != tc.wantRenewals {
+					t.Errorf("worker renewed the lease %d times, want %d", n, tc.wantRenewals)
+				}
+				if n := lost.Load(); n != tc.wantLost {
+					t.Errorf("lease reported as lost %d times, want %d", n, tc.wantLost)
+				}
+			})
+		})
+	}
+}
+
+// A client that gives up on a request gets the error of its context, and the
+// backend of the lock server sees the request cancelled.
+func TestHttpBackend_ContextReachesServerBackend(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cancelled := make(chan struct{})
+	server := httptest.NewServer(NewHttpBackendHandler(&stubBackend{renew: func(requestCtx context.Context, _ int32) error {
+		cancel()
+		<-requestCtx.Done()
+		close(cancelled)
+		return requestCtx.Err()
+	}}))
+	defer server.Close()
+
+	if err := NewHttpBackend(server.URL).RenewLease(ctx, lockgate.LockHandle{}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("renew: %v; want %v", err, context.Canceled)
+	}
+	select {
+	case <-cancelled:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the server backend did not see the request cancelled")
+	}
 }

@@ -1,10 +1,13 @@
 package file_lock
 
-import "time"
+import (
+	"context"
+	"time"
+)
 
 type LockObject interface {
 	GetName() string
 	TryLock(readOnly bool) (bool, error)
-	Lock(timeout time.Duration, readOnly bool, onWait func(doWait func() error) error) error
+	Lock(ctx context.Context, timeout time.Duration, readOnly bool, onWait func(doWait func() error) error) error
 	Unlock() error
 }

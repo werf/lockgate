@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"strconv"
@@ -11,10 +12,12 @@ import (
 )
 
 func run() error {
+	ctx := context.Background()
+
 	backend := distributed_locker.NewHttpBackend("http://localhost:55589")
 	l := distributed_locker.NewDistributedLocker(backend)
 
-	acquired, lockHandle, err := l.Acquire("mylock", lockgate.AcquireOptions{
+	acquired, lockHandle, err := l.Acquire(ctx, "mylock", lockgate.AcquireOptions{
 		OnWaitFunc: func(lockName string, doWait func() error) error {
 			fmt.Printf("WAITING FOR %s\n", lockName)
 			if err := doWait(); err != nil {
@@ -43,7 +46,7 @@ func run() error {
 
 	time.Sleep(time.Duration(secs) * time.Second)
 
-	return l.Release(lockHandle)
+	return l.Release(ctx, lockHandle)
 }
 
 func main() {
