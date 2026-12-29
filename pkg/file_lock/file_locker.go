@@ -81,9 +81,16 @@ func (locker *fileLocker) Lock() error {
 
 	if !locked {
 		if locker.OnWaitFunc != nil {
-			return locker.OnWaitFunc(func() error {
+			err := locker.OnWaitFunc(func() error {
 				return locker.pollLock()
 			})
+			if err != nil {
+				// The callback may fail after its doWait has taken the lock.
+				if unlockErr := locker.lockHandler.Unlock(); unlockErr != nil {
+					return fmt.Errorf("%w; error unlocking %q: %w", err, locker.FileLock.LockFilePath(), unlockErr)
+				}
+			}
+			return err
 		} else {
 			return locker.pollLock()
 		}

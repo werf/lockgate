@@ -69,12 +69,18 @@ func (l *FileLocker) Acquire(ctx context.Context, lockName string, opts lockgate
 		}
 	}
 
+	var acquired bool
+	var err error
 	if opts.NonBlocking {
-		acquired, err := lock.TryLock(opts.Shared)
-		return acquired, lockHandle, err
+		acquired, err = lock.TryLock(opts.Shared)
 	} else {
-		return true, lockHandle, lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc)
+		err = lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc)
+		acquired = err == nil
 	}
+	if !acquired {
+		l.getAndRemoveLock(lockHandle)
+	}
+	return acquired, lockHandle, err
 }
 
 func (l *FileLocker) Release(_ context.Context, lockHandle lockgate.LockHandle) error {
