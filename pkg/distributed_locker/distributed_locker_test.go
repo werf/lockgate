@@ -201,6 +201,28 @@ func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
 	})
 }
 
+// HoldLease returns when its context is done and stops renewing the lease, so
+// that the lease expires.
+func TestDistributedLocker_HoldLeaseStopsWhenContextIsDone(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
+		holder := mustAcquire(t, backend, AcquireOptions{})
+
+		const holdFor = 2 * DistributedLockLeaseTTLSeconds * time.Second
+		ctx, cancel := context.WithTimeout(t.Context(), holdFor)
+		defer cancel()
+		started := time.Now()
+		NewDistributedLocker(backend).HoldLease(ctx, testLockName, holder.UUID)
+		if held := time.Since(started); held != holdFor {
+			t.Fatalf("HoldLease returned after %s, want %s", held, holdFor)
+		}
+		mustWait(t, backend, AcquireOptions{})
+
+		time.Sleep((DistributedLockLeaseTTLSeconds + 1) * time.Second)
+		mustAcquire(t, backend, AcquireOptions{})
+	})
+}
+
 var shared = lockgate.AcquireOptions{Shared: true}
 
 func mustLock(t *testing.T, locker *DistributedLocker, opts lockgate.AcquireOptions) lockgate.LockHandle {
