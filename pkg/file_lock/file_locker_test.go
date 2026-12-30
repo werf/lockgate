@@ -50,7 +50,7 @@ func TestPollLock_TimeoutBoundaryDoesNotDeadlock(t *testing.T) {
 			timeout := pollTick + time.Duration(w)*timeoutStep
 			done := make(chan error, 1)
 			go func() {
-				done <- waiter.Lock(timeout, false, nil)
+				done <- waiter.Lock(t.Context(), timeout, false, nil)
 			}()
 
 			wg.Add(1)

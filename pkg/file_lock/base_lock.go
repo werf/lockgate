@@ -1,6 +1,7 @@
 package file_lock
 
 import (
+	"context"
 	"time"
 )
 
@@ -11,6 +12,7 @@ type locker interface {
 }
 
 type baseLocker struct {
+	Ctx        context.Context
 	Timeout    time.Duration
 	ReadOnly   bool
 	OnWaitFunc func(doWait func() error) error

@@ -1,6 +1,9 @@
 package optimistic_locking_store
 
-import "sync"
+import (
+	"context"
+	"sync"
+)
 
 type InMemoryStore struct {
 	Mux    sync.Mutex
@@ -15,7 +18,7 @@ func NewInMemoryStore() *InMemoryStore {
 	return &InMemoryStore{Values: make(map[string]*Value)}
 }
 
-func (store *InMemoryStore) GetValue(key string) (*Value, error) {
+func (store *InMemoryStore) GetValue(_ context.Context, key string) (*Value, error) {
 	store.Mux.Lock()
 	defer store.Mux.Unlock()
 
@@ -34,7 +37,7 @@ func (store *InMemoryStore) GetValue(key string) (*Value, error) {
 	}
 }
 
-func (store *InMemoryStore) PutValue(key string, value *Value) error {
+func (store *InMemoryStore) PutValue(_ context.Context, key string, value *Value) error {
 	store.Mux.Lock()
 	defer store.Mux.Unlock()
 

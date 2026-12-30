@@ -1,6 +1,7 @@
 package file_locker
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"sync"
@@ -29,18 +30,6 @@ func NewFileLocker(locksDir string) (*FileLocker, error) {
 	}, nil
 }
 
-func (l *FileLocker) newLock(lockHandle lockgate.LockHandle) file_lock.LockObject {
-	l.mux.Lock()
-	defer l.mux.Unlock()
-
-	if l, hasKey := l.locks[lockHandle.UUID]; hasKey {
-		return l
-	}
-
-	l.locks[lockHandle.UUID] = file_lock.NewFileLock(lockHandle.LockName, l.LocksDir)
-	return l.locks[lockHandle.UUID]
-}
-
 func (l *FileLocker) getAndRemoveLock(lockHandle lockgate.LockHandle) file_lock.LockObject {
 	l.mux.Lock()
 	defer l.mux.Unlock()
@@ -53,13 +42,13 @@ func (l *FileLocker) getAndRemoveLock(lockHandle lockgate.LockHandle) file_lock.
 	return nil
 }
 
-func (l *FileLocker) Acquire(lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
+func (l *FileLocker) Acquire(ctx context.Context, lockName string, opts lockgate.AcquireOptions) (bool, lockgate.LockHandle, error) {
 	lockHandle := lockgate.LockHandle{
 		UUID:     uuid.New().String(),
 		LockName: lockName,
 	}
 
-	lock := l.newLock(lockHandle)
+	lock := file_lock.NewFileLock(lockName, l.LocksDir)
 
 	var wrappedOnWaitFunc func(doWait func() error) error
 	if opts.OnWaitFunc != nil {
@@ -69,14 +58,20 @@ func (l *FileLocker) Acquire(lockName string, opts lockgate.AcquireOptions) (boo
 	}
 
 	if opts.NonBlocking {
-		acquired, err := lock.TryLock(opts.Shared)
-		return acquired, lockHandle, err
-	} else {
-		return true, lockHandle, lock.Lock(opts.Timeout, opts.Shared, wrappedOnWaitFunc)
+		if acquired, err := lock.TryLock(opts.Shared); !acquired {
+			return false, lockHandle, err
+		}
+	} else if err := lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc); err != nil {
+		return false, lockHandle, err
 	}
+
+	l.mux.Lock()
+	defer l.mux.Unlock()
+	l.locks[lockHandle.UUID] = lock
+	return true, lockHandle, nil
 }
 
-func (l *FileLocker) Release(lockHandle lockgate.LockHandle) error {
+func (l *FileLocker) Release(_ context.Context, lockHandle lockgate.LockHandle) error {
 	if lock := l.getAndRemoveLock(lockHandle); lock == nil {
 		return fmt.Errorf("unknown id %q for lock %q", lockHandle.UUID, lockHandle.LockName)
 	} else {

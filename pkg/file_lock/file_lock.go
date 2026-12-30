@@ -1,6 +1,7 @@
 package file_lock
 
 import (
+	"context"
 	"path/filepath"
 	"time"
 
@@ -19,9 +20,10 @@ type FileLock struct {
 	locker   *fileLocker
 }
 
-func (lock *FileLock) newLocker(timeout time.Duration, readOnly bool, onWaitFunc func(doWait func() error) error) *fileLocker {
+func (lock *FileLock) newLocker(ctx context.Context, timeout time.Duration, readOnly bool, onWaitFunc func(doWait func() error) error) *fileLocker {
 	return &fileLocker{
 		baseLocker: baseLocker{
+			Ctx:        ctx,
 			Timeout:    timeout,
 			ReadOnly:   readOnly,
 			OnWaitFunc: onWaitFunc,
@@ -31,12 +33,12 @@ func (lock *FileLock) newLocker(timeout time.Duration, readOnly bool, onWaitFunc
 }
 
 func (lock *FileLock) TryLock(readOnly bool) (bool, error) {
-	lock.locker = lock.newLocker(0, readOnly, nil)
+	lock.locker = lock.newLocker(context.Background(), 0, readOnly, nil)
 	return lock.BaseLock.TryLock(lock.locker)
 }
 
-func (lock *FileLock) Lock(timeout time.Duration, readOnly bool, onWait func(doWait func() error) error) error {
-	lock.locker = lock.newLocker(timeout, readOnly, onWait)
+func (lock *FileLock) Lock(ctx context.Context, timeout time.Duration, readOnly bool, onWait func(doWait func() error) error) error {
+	lock.locker = lock.newLocker(ctx, timeout, readOnly, onWait)
 	return lock.BaseLock.Lock(lock.locker)
 }
 

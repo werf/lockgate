@@ -1,6 +1,7 @@
 package distributed_locker
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"time"
@@ -25,14 +26,29 @@ func (handler *OptimisticLockingStorageBasedBackend) keyName(lockName string) st
 	return fmt.Sprintf("lockgate.io/%s", util.Sha3_224Hash(lockName))
 }
 
-func (backend *OptimisticLockingStorageBasedBackend) Acquire(lockName string, opts AcquireOptions) (lockgate.LockHandle, error) {
+// getValue and putValue check ctx before the store is accessed: a store may ignore it.
+func (backend *OptimisticLockingStorageBasedBackend) getValue(ctx context.Context, key string) (*optimistic_locking_store.Value, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	return backend.Store.GetValue(ctx, key)
+}
+
+func (backend *OptimisticLockingStorageBasedBackend) putValue(ctx context.Context, key string, value *optimistic_locking_store.Value) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	return backend.Store.PutValue(ctx, key, value)
+}
+
+func (backend *OptimisticLockingStorageBasedBackend) Acquire(ctx context.Context, lockName string, opts AcquireOptions) (lockgate.LockHandle, error) {
 	storeKeyName := backend.keyName(lockName)
 	// A lease that changed between two reads is read once more; if it changes again, wait.
 	reread := false
 
 RETRY_ACQUIRE:
-	if value, err := backend.Store.GetValue(storeKeyName); err != nil {
-		return lockgate.LockHandle{}, fmt.Errorf("unable to get store value by name %s: %s", storeKeyName, err)
+	if value, err := backend.getValue(ctx, storeKeyName); err != nil {
+		return lockgate.LockHandle{}, fmt.Errorf("unable to get store value by name %s: %w", storeKeyName, err)
 	} else {
 		debug("(acquire lock %q) got record by key %s: %#v", lockName, storeKeyName, value)
 
@@ -46,7 +62,7 @@ RETRY_ACQUIRE:
 			if time.Now().After(time.Unix(oldLease.ExpireAtTimestamp, 0)) {
 				debug("(acquire lock %q) old lease expired, try to take over!", lockName)
 
-				if newLease, err := backend.TakeIfOldest(oldLease.LockHandle, opts.AcquirerId, opts.Shared); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+				if newLease, err := backend.TakeIfOldest(ctx, oldLease.LockHandle, opts.AcquirerId, opts.Shared); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
 					if reread {
 						return lockgate.LockHandle{}, ErrShouldWait
 					}
@@ -71,18 +87,18 @@ RETRY_ACQUIRE:
 				debug("(acquire lock %q) incremented shared holders counter for existing lease: %#v", lockName, oldLease)
 
 				setLockLeaseIntoStoreValue(oldLease, value)
-				if err := backend.Store.PutValue(storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
+				if err := backend.putValue(ctx, storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
 					debug("(acquire lock %q) update key %s optimistic locking error! Will retry acquire ...", lockName, storeKeyName)
-					time.Sleep(DistributedOptimisticLockingRetryPeriodSeconds * time.Second)
+					sleep(ctx, DistributedOptimisticLockingRetryPeriodSeconds*time.Second)
 					goto RETRY_ACQUIRE
 				} else if err != nil {
-					return lockgate.LockHandle{}, fmt.Errorf("unable to put store value by key %s: %s", storeKeyName, err)
+					return lockgate.LockHandle{}, fmt.Errorf("unable to put store value by key %s: %w", storeKeyName, err)
 				}
 
 				return oldLease.LockHandle, nil
 			}
 			// Keep acquirer's place in line by updating the expiration date
-			if err := backend.UpdateQueue(oldLease.LockHandle, opts.AcquirerId); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
+			if err := backend.UpdateQueue(ctx, oldLease.LockHandle, opts.AcquirerId); IsErrLockAlreadyLeased(err) || IsErrNoExistingLockLeaseFound(err) {
 				if reread {
 					return lockgate.LockHandle{}, ErrShouldWait
 				}
@@ -101,20 +117,20 @@ RETRY_ACQUIRE:
 		debug("(acquire lock %q) new lease: %#v", lockName, newLease)
 
 		setLockLeaseIntoStoreValue(newLease, value)
-		if err := backend.Store.PutValue(storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
+		if err := backend.putValue(ctx, storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
 			debug("(acquire lock %q update key %s optimistic locking error! Will retry acquire ...", lockName, storeKeyName)
-			time.Sleep(DistributedOptimisticLockingRetryPeriodSeconds * time.Second)
+			sleep(ctx, DistributedOptimisticLockingRetryPeriodSeconds*time.Second)
 			goto RETRY_ACQUIRE
 		} else if err != nil {
-			return lockgate.LockHandle{}, fmt.Errorf("unable to put store value by key %s: %s", storeKeyName, err)
+			return lockgate.LockHandle{}, fmt.Errorf("unable to put store value by key %s: %w", storeKeyName, err)
 		}
 
 		return newLease.LockHandle, nil
 	}
 }
 
-func (backend *OptimisticLockingStorageBasedBackend) RenewLease(handle lockgate.LockHandle) error {
-	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, lease *LockLeaseRecord) error {
+func (backend *OptimisticLockingStorageBasedBackend) RenewLease(ctx context.Context, handle lockgate.LockHandle) error {
+	return backend.changeLease(ctx, handle, func(value *optimistic_locking_store.Value, lease *LockLeaseRecord) error {
 		// Release keeps a lease without holders in the store for queued acquirers.
 		if lease.SharedHoldersCount <= 0 {
 			return ErrNoExistingLockLeaseFound
@@ -127,9 +143,9 @@ func (backend *OptimisticLockingStorageBasedBackend) RenewLease(handle lockgate.
 
 // If the acquirer is first in line or nobody else is waiting, update the lease with a new UUID.
 // If the acquirer is not first in line, they need to wait.
-func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgate.LockHandle, acquirerId string, shared bool) (*LockLeaseRecord, error) {
+func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(ctx context.Context, handle lockgate.LockHandle, acquirerId string, shared bool) (*LockLeaseRecord, error) {
 	var newLease *LockLeaseRecord
-	err := backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
+	err := backend.changeLease(ctx, handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
 		// changeLease retries on a write conflict: forget the lease of a failed attempt.
 		newLease = nil
 
@@ -199,11 +215,11 @@ func (backend *OptimisticLockingStorageBasedBackend) TakeIfOldest(handle lockgat
 }
 
 // Renew queue member's expiration
-func (backend *OptimisticLockingStorageBasedBackend) UpdateQueue(handle lockgate.LockHandle, acquirerId string) error {
+func (backend *OptimisticLockingStorageBasedBackend) UpdateQueue(ctx context.Context, handle lockgate.LockHandle, acquirerId string) error {
 	if acquirerId == "" {
 		return nil
 	}
-	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
+	return backend.changeLease(ctx, handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
 		// An expired entry has lost its place in line: the acquirer queues anew.
 		if member, ok := currentLease.QueueMembers[acquirerId]; ok && member.ExpireAtTimestamp >= time.Now().Unix() {
 			member.ExpireAtTimestamp = time.Now().Unix() + DistributedLockLeaseTTLSeconds
@@ -221,8 +237,8 @@ func (backend *OptimisticLockingStorageBasedBackend) UpdateQueue(handle lockgate
 	})
 }
 
-func (backend *OptimisticLockingStorageBasedBackend) Release(handle lockgate.LockHandle) error {
-	return backend.changeLease(handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
+func (backend *OptimisticLockingStorageBasedBackend) Release(ctx context.Context, handle lockgate.LockHandle) error {
+	return backend.changeLease(ctx, handle, func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error {
 		// Release keeps a lease without holders in the store for queued acquirers.
 		if currentLease.SharedHoldersCount <= 0 {
 			return ErrNoExistingLockLeaseFound
@@ -253,12 +269,12 @@ func (backend *OptimisticLockingStorageBasedBackend) Release(handle lockgate.Loc
 	})
 }
 
-func (backend *OptimisticLockingStorageBasedBackend) changeLease(lockHandle lockgate.LockHandle, changeFunc func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error) error {
+func (backend *OptimisticLockingStorageBasedBackend) changeLease(ctx context.Context, lockHandle lockgate.LockHandle, changeFunc func(value *optimistic_locking_store.Value, currentLease *LockLeaseRecord) error) error {
 	storeKeyName := backend.keyName(lockHandle.LockName)
 
 RETRY_CHANGE:
-	if value, err := backend.Store.GetValue(storeKeyName); err != nil {
-		return err
+	if value, err := backend.getValue(ctx, storeKeyName); err != nil {
+		return fmt.Errorf("change lock %q lease: %w", lockHandle.LockName, err)
 	} else {
 		debug("(change lock %q lease) get store value by key %s -> %#v", lockHandle.LockName, storeKeyName, value)
 
@@ -274,12 +290,12 @@ RETRY_CHANGE:
 			}
 		}
 
-		if err := backend.Store.PutValue(storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
+		if err := backend.putValue(ctx, storeKeyName, value); optimistic_locking_store.IsErrRecordVersionChanged(err) {
 			debug("(change lock %q lease) update store value by key %s optimistic locking error! Will retry change...", lockHandle.LockName, storeKeyName)
-			time.Sleep(DistributedOptimisticLockingRetryPeriodSeconds * time.Second)
+			sleep(ctx, DistributedOptimisticLockingRetryPeriodSeconds*time.Second)
 			goto RETRY_CHANGE
 		} else if err != nil {
-			return err
+			return fmt.Errorf("change lock %q lease: %w", lockHandle.LockName, err)
 		}
 
 		return nil

@@ -2,31 +2,32 @@ package util
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io/ioutil"
 	"net/http"
 )
 
-func PerformHttpPost(client *http.Client, url string, request, response interface{}) error {
+func PerformHttpPost(ctx context.Context, client *http.Client, url string, request, response interface{}) error {
 	body, err := json.Marshal(request)
 	if err != nil {
 		return fmt.Errorf("unable to marshal request data: %s", err)
 	}
 
-	req, err := http.NewRequest("POST", url, bytes.NewBuffer(body))
+	req, err := http.NewRequestWithContext(ctx, "POST", url, bytes.NewBuffer(body))
 	if err != nil {
 		return fmt.Errorf("unable to create POST request for %q: %s", url, err)
 	}
 
 	resp, err := client.Do(req)
 	if err != nil {
-		return fmt.Errorf("error requesting url %q: %s", url, err)
+		return fmt.Errorf("error requesting url %q: %w", url, err)
 	}
 
 	defer resp.Body.Close()
 	if body, err := ioutil.ReadAll(resp.Body); err != nil {
-		return fmt.Errorf("error reading response of %q request: %s", url, err)
+		return fmt.Errorf("error reading response of %q request: %w", url, err)
 	} else if resp.StatusCode != 200 {
 		return fmt.Errorf("got bad response %s by url %q request:\n%s", resp.Status, url, body)
 	} else {

@@ -79,17 +79,22 @@ func (locker *fileLocker) Lock() error {
 		return fmt.Errorf("error trying to lock file %s: %s", locker.FileLock.LockFilePath(), err)
 	}
 
-	if !locked {
-		if locker.OnWaitFunc != nil {
-			return locker.OnWaitFunc(func() error {
-				return locker.pollLock()
-			})
-		} else {
-			return locker.pollLock()
-		}
+	if locked {
+		return nil
+	}
+	if locker.OnWaitFunc == nil {
+		return locker.pollLock()
 	}
 
-	return nil
+	err = locker.OnWaitFunc(locker.pollLock)
+	if err == nil {
+		return nil
+	}
+	// The callback may fail after its doWait has taken the lock.
+	if unlockErr := locker.lockHandler.Unlock(); unlockErr != nil {
+		return fmt.Errorf("%w; error unlocking %q: %w", err, locker.FileLock.LockFilePath(), unlockErr)
+	}
+	return err
 }
 
 func (locker *fileLocker) pollLock() error {
@@ -124,14 +129,19 @@ func (locker *fileLocker) pollLock() error {
 		}
 	}()
 
-	if locker.Timeout == 0 {
-		return <-flockRes
+	var timeout <-chan time.Time
+	if locker.Timeout != 0 {
+		timeout = time.After(locker.Timeout)
 	}
 
+	var waitErr error
 	select {
 	case err := <-flockRes:
 		return err
-	case <-time.After(locker.Timeout):
+	case <-timeout:
+		waitErr = fmt.Errorf("%q file lock timeout %s expired", locker.FileLock.LockFilePath(), locker.Timeout)
+	case <-locker.Ctx.Done():
+		waitErr = fmt.Errorf("wait for %q file lock: %w", locker.FileLock.LockFilePath(), locker.Ctx.Err())
 	}
 
 	cancelPoll <- true
@@ -143,13 +153,13 @@ func (locker *fileLocker) pollLock() error {
 	case err := <-flockRes:
 		if err == nil {
 			if err := locker.lockHandler.Unlock(); err != nil {
-				return fmt.Errorf("error unlocking %q acquired right at the lock timeout expiration: %s", locker.FileLock.LockFilePath(), err)
+				return fmt.Errorf("error unlocking %q acquired right at the lock timeout expiration or cancellation: %w", locker.FileLock.LockFilePath(), err)
 			}
 		}
 	default:
 	}
 
-	return fmt.Errorf("%q file lock timeout %s expired", locker.FileLock.LockFilePath(), locker.Timeout)
+	return waitErr
 }
 
 func (locker *fileLocker) Unlock() error {

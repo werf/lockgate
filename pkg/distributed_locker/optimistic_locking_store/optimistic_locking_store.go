@@ -1,12 +1,15 @@
 package optimistic_locking_store
 
-import "errors"
+import (
+	"context"
+	"errors"
+)
 
 var ErrRecordVersionChanged = errors.New("record version changed")
 
 type OptimisticLockingStore interface {
-	GetValue(key string) (*Value, error)
-	PutValue(key string, value *Value) error
+	GetValue(ctx context.Context, key string) (*Value, error)
+	PutValue(ctx context.Context, key string, value *Value) error
 }
 
 type Value struct {

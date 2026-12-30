@@ -124,7 +124,7 @@ with Salesforce orgs.
 backend := distributed_locker.NewHttpBackend(serverUrl)
 l := distributed_locker.NewDistributedLocker(backend)
 
-acquired, lockHandle, err := l.Acquire(lockName, lockgate.AcquireOptions{
+acquired, lockHandle, err := l.Acquire(ctx, lockName, lockgate.AcquireOptions{
    AcquirerId: uuid.New().String(),
    OnWaitFunc: func(lockName string, doWait func() error) error {
       done := make(chan struct{})
@@ -157,7 +157,7 @@ you want to block while waiting for a lease, then renew the lease in the backgro
 ```
 backend := distributed_locker.NewHttpBackend(serverUrl)
 l := distributed_locker.NewDistributedLocker(backend)
-l.HoldLease(lockName, uuid)
+l.HoldLease(ctx, lockName, uuid)
 ```
 
 ## Lockgate HTTP lock server
@@ -196,11 +196,15 @@ In the following example, a `locker` object instance is created using one of the
 
 ```
 import (
+	"context"
+
 	"github.com/werf/lockgate"
 	"github.com/werf/lockgate/pkg/distributed_locker"
 )
 
 func main() {
+	ctx := context.Background()
+
 	// Create Kubernetes based locker in ns/mynamespace cm/myconfigmap.
 	// Initialize kubeDynamicClient using https://github.com/kubernetes/client-go.
         locker := lockgate.NewKubernetesLocker(
@@ -220,7 +224,7 @@ func main() {
 
 	// Case 1: simple blocking lock
 
-	acquired, lock, err := locker.Acquire("myresource", lockgate.AcquireOptions{Shared: false, Timeout: 30*time.Second}
+	acquired, lock, err := locker.Acquire(ctx, "myresource", lockgate.AcquireOptions{Shared: false, Timeout: 30*time.Second})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: failed to lock myresource: %s\n", err)
 		os.Exit(1)
@@ -228,14 +232,14 @@ func main() {
 
 	// ...
 
-	if err := locker.Release(lock); err != nil {
+	if err := locker.Release(ctx, lock); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: failed to unlock myresource: %s\n", err)
 		os.Exit(1)
 	}
 
 	// Case 2: WithAcquire wrapper
 
-	if err := lockgate.WithAcquire(locker, "myresource", lockgate.AcquireOptions{Shared: false, Timeout: 30*time.Second}, func(acquired bool) error {
+	if err := lockgate.WithAcquire(ctx, locker, "myresource", lockgate.AcquireOptions{Shared: false, Timeout: 30*time.Second}, func(acquired bool) error {
 		// ...
 	}); err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: failed to perform an operation with locker myresource: %s\n", err)
@@ -244,7 +248,7 @@ func main() {
 	
 	// Case 3: non-blocking
 
-	acquired, lock, err := locker.Acquire("myresource", lockgate.AcquireOptions{Shared: false, NonBlocking: true})
+	acquired, lock, err := locker.Acquire(ctx, "myresource", lockgate.AcquireOptions{Shared: false, NonBlocking: true})
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "ERROR: failed to lock myresource: %s\n", err)
 		os.Exit(1)
@@ -253,7 +257,7 @@ func main() {
 	if acquired {
 		// ...
 
-		if err := locker.Release(lock); err != nil {
+		if err := locker.Release(ctx, lock); err != nil {
 			fmt.Fprintf(os.Stderr, "ERROR: failed to unlock myresource: %s\n", err)
 			os.Exit(1)
 		}
