@@ -13,8 +13,7 @@ import (
 	"k8s.io/client-go/rest"
 )
 
-// The context of the caller reaches the Kubernetes client. The client is a real
-// one: client-go/dynamic/fake ignores contexts.
+// The client is a real one: client-go/dynamic/fake ignores contexts.
 func TestKubernetesResourceAnnotationsStore_PassesContext(t *testing.T) {
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")

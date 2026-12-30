@@ -741,8 +741,7 @@ func TestAcquire_RetriesTakeoverAfterWriteConflict(t *testing.T) {
 	}
 }
 
-// Every write conflicts. An acquirer and a renewal must stop retrying when their
-// context is done.
+// Every write conflicts: an acquirer and a renewal retry until their context is done.
 func TestBackend_ConflictRetriesStopWhenContextIsDone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		inner := optimistic_locking_store.NewInMemoryStore()

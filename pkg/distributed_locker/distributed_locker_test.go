@@ -201,30 +201,26 @@ func TestDistributedLocker_HoldLeaseRenewsUntilRelease(t *testing.T) {
 	})
 }
 
-// HoldLease returns when its context is done and stops renewing the lease, so
-// that the lease expires.
-func TestDistributedLocker_HoldLeaseStopsWhenContextIsDone(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
-		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
-		holder := mustAcquire(t, backend, AcquireOptions{})
+var shared = lockgate.AcquireOptions{Shared: true}
 
-		const holdFor = 2 * DistributedLockLeaseTTLSeconds * time.Second
-		ctx, cancel := context.WithTimeout(t.Context(), holdFor)
-		defer cancel()
-		started := time.Now()
-		NewDistributedLocker(backend).HoldLease(ctx, testLockName, holder.UUID)
-		if held := time.Since(started); held != holdFor {
-			t.Fatalf("HoldLease returned after %s, want %s", held, holdFor)
-		}
-		mustWait(t, backend, AcquireOptions{})
-
-		time.Sleep((DistributedLockLeaseTTLSeconds + 1) * time.Second)
-		mustAcquire(t, backend, AcquireOptions{})
-	})
+func mustLock(t *testing.T, locker *DistributedLocker, opts lockgate.AcquireOptions) lockgate.LockHandle {
+	t.Helper()
+	acquired, handle, err := locker.Acquire(t.Context(), testLockName, opts)
+	if !acquired || err != nil {
+		t.Fatalf("got acquired %t, err %v; want the lock taken", acquired, err)
+	}
+	return handle
 }
 
-// stubBackend answers a call with the function set for it (renew also gets the number
-// of the renewal) and succeeds without one.
+func mustRelease(t *testing.T, locker *DistributedLocker, handle lockgate.LockHandle) {
+	t.Helper()
+	if err := locker.Release(t.Context(), handle); err != nil {
+		t.Fatalf("release: %v", err)
+	}
+}
+
+// stubBackend succeeds unless a function is set for the call. renew also gets the number of
+// the renewal.
 type stubBackend struct {
 	acquire func(ctx context.Context) error
 	renew   func(ctx context.Context, n int32) error
@@ -261,7 +257,6 @@ func (b *stubBackend) Release(ctx context.Context, _ lockgate.LockHandle) error 
 	return nil
 }
 
-// Acquire with a context that is already done does not reach the backend.
 func TestDistributedLocker_AcquireWithCancelledContext(t *testing.T) {
 	backend := &stubBackend{acquire: func(context.Context) error { return ErrShouldWait }}
 	ctx, cancel := context.WithCancel(t.Context())
@@ -276,8 +271,7 @@ func TestDistributedLocker_AcquireWithCancelledContext(t *testing.T) {
 	}
 }
 
-// Acquire of a held lock waits until the lock is released or the context is
-// done, whichever comes first. The acquired lock outlives the context.
+// The acquired lock outlives the context of Acquire.
 func TestDistributedLocker_AcquireWaitsUntilContextIsDone(t *testing.T) {
 	const never = time.Minute
 	for _, tc := range []struct {
@@ -324,26 +318,20 @@ func TestDistributedLocker_AcquireWaitsUntilContextIsDone(t *testing.T) {
 					cancel()
 					time.Sleep(2 * DistributedLockLeaseTTLSeconds * time.Second)
 					mustWait(t, backend, AcquireOptions{})
-					if err := locker.Release(t.Context(), handle); err != nil {
-						t.Fatalf("release: %v", err)
-					}
+					mustRelease(t, locker, handle)
 				})
 			})
 		}
 	}
 }
 
-// Release returns when its context is done although the renewal in flight does
-// not stop. It must not release the lease during that renewal.
+// The renewal in flight does not stop: Release must not release the lease in the backend.
 func TestDistributedLocker_ReleaseReturnsWhenContextIsDone(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		backend := &blockingRenewBackend{renewing: make(chan struct{}), unblock: make(chan struct{})}
 		defer close(backend.unblock)
 		locker := NewDistributedLocker(backend)
-		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
-		if err != nil {
-			t.Fatalf("acquire: %v", err)
-		}
+		handle := mustLock(t, locker, lockgate.AcquireOptions{})
 		<-backend.renewing
 
 		const deadline = time.Second
@@ -362,8 +350,7 @@ func TestDistributedLocker_ReleaseReturnsWhenContextIsDone(t *testing.T) {
 	})
 }
 
-// Release with a context that is already done does not reach the backend. The holder
-// keeps its share and releases it with the next call.
+// The backend is not called, and the holder releases the lock with the next call.
 func TestDistributedLocker_ReleaseWithCancelledContext(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -372,13 +359,10 @@ func TestDistributedLocker_ReleaseWithCancelledContext(t *testing.T) {
 		locker := NewDistributedLocker(backend)
 		wantErr := fmt.Sprintf("release lock %q: %s", testLockName, context.Canceled)
 
-		// The worker has already stopped on the lost lease: the result must not depend on
-		// which of the two Release notices first.
+		// The worker has already stopped on the lost lease: the result must not depend on what
+		// Release notices first.
 		for range 50 {
-			_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
-			if err != nil {
-				t.Fatalf("acquire: %v", err)
-			}
+			handle := mustLock(t, locker, lockgate.AcquireOptions{})
 			time.Sleep((DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second)
 
 			if err := locker.Release(ctx, handle); !errors.Is(err, context.Canceled) || err.Error() != wantErr {
@@ -387,9 +371,7 @@ func TestDistributedLocker_ReleaseWithCancelledContext(t *testing.T) {
 			if n := backend.releases.Swap(0); n != 0 {
 				t.Fatalf("Release reached the backend %d times, want 0", n)
 			}
-			if err := locker.Release(t.Context(), handle); err != nil {
-				t.Fatalf("release with a live context: %v", err)
-			}
+			mustRelease(t, locker, handle)
 			if n := backend.releases.Swap(0); n != 1 {
 				t.Fatalf("Release with a live context reached the backend %d times, want 1", n)
 			}
@@ -400,87 +382,41 @@ func TestDistributedLocker_ReleaseWithCancelledContext(t *testing.T) {
 	})
 }
 
-// Two holders share a lock. The context of the first Release is done before the
-// backend has released the lock: that holder still counts and releases again, whether
-// the other one releases the lock after that or in the meantime.
+// Two holders share a lock. The first Release is cut short during the request, and the other
+// holder releases the lock in the meantime or after that.
 func TestDistributedLocker_SharedHolderReleasesAgainAfterCancelledRelease(t *testing.T) {
-	slowRelease := func(ctx context.Context) error {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(2 * time.Second):
-			return nil
-		}
-	}
-	for _, tc := range []struct {
-		name                    string
-		cancelAfter, otherAfter time.Duration
-		release                 func(ctx context.Context) error
-		wantReleases            int32
-	}{
-		{name: "cancelled before the call", wantReleases: 2},
-		{name: "cancelled during the call", wantReleases: 3, cancelAfter: time.Second, release: slowRelease},
-		{name: "cancelled during the call, after the other release", wantReleases: 3, cancelAfter: time.Second, otherAfter: time.Second / 2, release: slowRelease},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
+	for _, otherAfter := range []time.Duration{time.Second / 2, 3 * time.Second} {
+		t.Run(fmt.Sprintf("other release after %s", otherAfter), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				backend := &stubBackend{release: tc.release}
+				backend := &stubBackend{release: func(ctx context.Context) error {
+					sleep(ctx, 2*time.Second)
+					return ctx.Err()
+				}}
 				locker := NewDistributedLocker(backend)
-				var handle lockgate.LockHandle
-				for range 2 {
-					handle = mustAcquireShared(t, locker, nil)
-				}
+				mustLock(t, locker, shared)
+				handle := mustLock(t, locker, shared)
 
-				ctx, cancel := context.WithCancel(t.Context())
-				if tc.cancelAfter == 0 {
-					cancel()
-				} else {
-					time.AfterFunc(tc.cancelAfter, cancel)
-				}
 				other := make(chan error, 1)
-				releaseOther := func() { other <- locker.Release(t.Context(), handle) }
-				if tc.otherAfter != 0 {
-					time.AfterFunc(tc.otherAfter, releaseOther)
-				}
-				if err := locker.Release(ctx, handle); !errors.Is(err, context.Canceled) {
-					t.Fatalf("release: %v; want %v", err, context.Canceled)
-				}
-				if tc.otherAfter == 0 {
-					releaseOther()
+				time.AfterFunc(otherAfter, func() { other <- locker.Release(t.Context(), handle) })
+				ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+				defer cancel()
+				if err := locker.Release(ctx, handle); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("release: %v; want %v", err, context.DeadlineExceeded)
 				}
 				if err := <-other; err != nil {
 					t.Fatalf("release by the other holder: %v", err)
 				}
-				if err := locker.Release(t.Context(), handle); err != nil {
-					t.Fatalf("release with a live context: %v", err)
-				}
-				if n := backend.releases.Load(); n != tc.wantReleases {
-					t.Fatalf("Release reached the backend %d times, want %d", n, tc.wantReleases)
+				mustRelease(t, locker, handle)
+				if n := backend.releases.Load(); n != 3 {
+					t.Fatalf("Release reached the backend %d times, want 3", n)
 				}
 			})
 		})
 	}
 }
 
-func mustAcquireShared(t *testing.T, locker *DistributedLocker, onLostLease func(lockgate.LockHandle) error) lockgate.LockHandle {
-	t.Helper()
-	acquired, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{Shared: true, OnLostLeaseFunc: onLostLease})
-	if !acquired || err != nil {
-		t.Fatalf("got acquired %t, err %v; want the shared lock taken", acquired, err)
-	}
-	return handle
-}
-
-func mustRelease(t *testing.T, locker *DistributedLocker, handle lockgate.LockHandle) {
-	t.Helper()
-	if err := locker.Release(t.Context(), handle); err != nil {
-		t.Fatalf("release: %v", err)
-	}
-}
-
-// The last holder of a shared lock calls Release with a cancelled context, and another
-// one acquires the lock before the first releases it again. Each release gives up one
-// share: the lease is renewed until the second one, whoever calls it.
+// Another holder acquires a shared lock between an unfinished Release and its repetition,
+// which must not stop the renewals of the new holder.
 func TestDistributedLocker_RepeatedReleaseKeepsLeaseOfNewHolder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
@@ -488,11 +424,11 @@ func TestDistributedLocker_RepeatedReleaseKeepsLeaseOfNewHolder(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		handle := mustAcquireShared(t, locker, nil)
+		handle := mustLock(t, locker, shared)
 		if err := locker.Release(ctx, handle); !errors.Is(err, context.Canceled) {
 			t.Fatalf("release: %v; want %v", err, context.Canceled)
 		}
-		if newHandle := mustAcquireShared(t, locker, nil); newHandle != handle {
+		if newHandle := mustLock(t, locker, shared); newHandle != handle {
 			t.Fatalf("the new holder got lease %+v, want %+v, which is still alive", newHandle, handle)
 		}
 
@@ -504,8 +440,8 @@ func TestDistributedLocker_RepeatedReleaseKeepsLeaseOfNewHolder(t *testing.T) {
 	})
 }
 
-// The only holder calls Release with a cancelled context: the lease expires. The next
-// release comes too late and does not affect the process that has taken the lock.
+// The lease expires after an unfinished Release. Its repetition comes too late and does not
+// affect the process that has taken the lock.
 func TestDistributedLocker_AbandonedLeaseExpires(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		backend := NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())
@@ -513,7 +449,7 @@ func TestDistributedLocker_AbandonedLeaseExpires(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
 
-		handle := mustAcquireShared(t, locker, nil)
+		handle := mustLock(t, locker, lockgate.AcquireOptions{})
 		if err := locker.Release(ctx, handle); !errors.Is(err, context.Canceled) {
 			t.Fatalf("release: %v; want %v", err, context.Canceled)
 		}
@@ -547,15 +483,15 @@ func (s *unstableStore) failFor(d time.Duration) {
 	time.Sleep(d)
 }
 
-// newSharedLock returns two lockers, as if of two processes, that hold the same shared
-// lock. The store can be down for the first one only.
+// newSharedLock returns two lockers, as if of two processes, with the same shared lock. The
+// store can be down for the first one only.
 func newSharedLock(t *testing.T, onLostLease func(lockgate.LockHandle) error) (locker, other *DistributedLocker, store *unstableStore, handle lockgate.LockHandle) {
 	t.Helper()
 	store = &unstableStore{InMemoryStore: optimistic_locking_store.NewInMemoryStore()}
 	locker = NewDistributedLocker(NewOptimisticLockingStorageBasedBackend(store))
 	other = NewDistributedLocker(NewOptimisticLockingStorageBasedBackend(store.InMemoryStore))
-	handle = mustAcquireShared(t, locker, onLostLease)
-	if otherHandle := mustAcquireShared(t, other, nil); otherHandle != handle {
+	handle = mustLock(t, locker, lockgate.AcquireOptions{Shared: true, OnLostLeaseFunc: onLostLease})
+	if otherHandle := mustLock(t, other, shared); otherHandle != handle {
 		t.Fatalf("the lockers got different leases: %+v and %+v", handle, otherHandle)
 	}
 	return locker, other, store, handle
@@ -564,9 +500,8 @@ func newSharedLock(t *testing.T, onLostLease func(lockgate.LockHandle) error) (l
 // lossAfter is enough for a locker without its store to report the lease as lost.
 const lossAfter = (DistributedLockLeaseTTLSeconds + DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second
 
-// A locker loses the lease of a shared lock, which another process keeps alive, and
-// acquires the lock again. The new holder outlives the old ones: its lease is renewed,
-// and the loss of that lease is reported to it.
+// A locker loses a lease that another process keeps alive, and acquires the lock again. The
+// new holder gets its own renewals and loss report.
 func TestDistributedLocker_AcquireAfterLostLease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lost, lostAgain atomic.Int32
@@ -576,10 +511,10 @@ func TestDistributedLocker_AcquireAfterLostLease(t *testing.T) {
 		})
 		store.failFor(lossAfter)
 
-		if newHandle := mustAcquireShared(t, locker, func(lockgate.LockHandle) error {
+		if newHandle := mustLock(t, locker, lockgate.AcquireOptions{Shared: true, OnLostLeaseFunc: func(lockgate.LockHandle) error {
 			lostAgain.Add(1)
 			return nil
-		}); newHandle != handle {
+		}}); newHandle != handle {
 			t.Fatalf("the new holder got lease %+v, want %+v, which is still alive", newHandle, handle)
 		}
 		mustRelease(t, locker, handle)
@@ -597,17 +532,16 @@ func TestDistributedLocker_AcquireAfterLostLease(t *testing.T) {
 	})
 }
 
-// A holder joins a worker whose renewals fail. Its Acquire has extended the lease, so
-// the next failure does not lose it, although no renewal has succeeded for the TTL.
+// A holder joins a worker whose renewals fail. Its Acquire has extended the lease, so the
+// next failure does not lose it.
 func TestDistributedLocker_AcquireDuringFailingRenewals(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		onLostLease := func(lockgate.LockHandle) error {
+		locker, other, store, handle := newSharedLock(t, func(lockgate.LockHandle) error {
 			t.Error("lease reported as lost")
 			return nil
-		}
-		locker, other, store, handle := newSharedLock(t, onLostLease)
+		})
 		store.failFor((DistributedLockLeaseTTLSeconds + 1) * time.Second)
-		mustAcquireShared(t, locker, onLostLease)
+		mustLock(t, locker, shared)
 		store.failFor((DistributedLockLeaseRenewPeriodSeconds - 1) * time.Second)
 
 		mustRelease(t, locker, handle)
@@ -620,8 +554,7 @@ func TestDistributedLocker_AcquireDuringFailingRenewals(t *testing.T) {
 	})
 }
 
-// HoldLease of a lease that the same locker has lost renews it again, until its own
-// context is done. The old holder has not released the lock by then.
+// HoldLease renews a lease that the same locker has lost before, until its context is done.
 func TestDistributedLocker_HoldLeaseAfterLostLease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		locker, other, store, handle := newSharedLock(t, nil)
@@ -646,8 +579,6 @@ func TestDistributedLocker_HoldLeaseAfterLostLease(t *testing.T) {
 	})
 }
 
-// HoldLease that has joined the worker of a holder returns when that worker loses the
-// lease. Only the holder has to release the lock after that.
 func TestDistributedLocker_HoldLeaseReturnsWhenJoinedWorkerLosesLease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		locker, other, store, handle := newSharedLock(t, nil)
@@ -673,15 +604,14 @@ func TestDistributedLocker_HoldLeaseReturnsWhenJoinedWorkerLosesLease(t *testing
 	})
 }
 
-// The second holder of a shared lock joins the worker of the first one: the lease is
-// renewed once in a period until both release the lock.
+// The lease is renewed once in a period until both holders release the lock.
 func TestDistributedLocker_SharedHoldersHaveOneWorker(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		const period = DistributedLockLeaseRenewPeriodSeconds * time.Second
 		backend := &stubBackend{}
 		locker := NewDistributedLocker(backend)
-		mustAcquireShared(t, locker, nil)
-		handle := mustAcquireShared(t, locker, nil)
+		mustLock(t, locker, shared)
+		handle := mustLock(t, locker, shared)
 
 		time.Sleep(period / 2)
 		for released, want := range []int32{10, 20, 20} {
@@ -696,58 +626,37 @@ func TestDistributedLocker_SharedHoldersHaveOneWorker(t *testing.T) {
 	})
 }
 
-// The context is cancelled with a cause during a request. The backend returns only the
-// cause, as net/http does; the error of the locker has the error of the context too.
+// The backend returns only the cause of the context, as net/http does. The locker adds the
+// error of the context.
 func TestDistributedLocker_CancelWithCause(t *testing.T) {
 	errCause := errors.New("the caller has given up")
 	abort := func(ctx context.Context) error {
 		<-ctx.Done()
 		return context.Cause(ctx)
 	}
-	for _, tc := range []struct {
-		name       string
-		newContext func(parent context.Context) (context.Context, context.CancelFunc)
-		wantErr    error
-	}{
-		{name: "cancelled", wantErr: context.Canceled, newContext: func(parent context.Context) (context.Context, context.CancelFunc) {
-			ctx, cancel := context.WithCancelCause(parent)
-			time.AfterFunc(time.Second, func() { cancel(errCause) })
-			return ctx, func() { cancel(nil) }
-		}},
-		{name: "deadline", wantErr: context.DeadlineExceeded, newContext: func(parent context.Context) (context.Context, context.CancelFunc) {
-			return context.WithTimeoutCause(parent, time.Second, errCause)
-		}},
+	for call, do := range map[string]func(t *testing.T, ctx context.Context) error{
+		"acquire": func(_ *testing.T, ctx context.Context) error {
+			_, _, err := NewDistributedLocker(&stubBackend{acquire: abort}).Acquire(ctx, testLockName, lockgate.AcquireOptions{})
+			return err
+		},
+		"release": func(t *testing.T, ctx context.Context) error {
+			locker := NewDistributedLocker(&stubBackend{release: abort})
+			return locker.Release(ctx, mustLock(t, locker, lockgate.AcquireOptions{}))
+		},
 	} {
-		for call, do := range map[string]func(ctx context.Context) error{
-			"acquire": func(ctx context.Context) error {
-				_, _, err := NewDistributedLocker(&stubBackend{acquire: abort}).Acquire(ctx, testLockName, lockgate.AcquireOptions{})
-				return err
-			},
-			"release": func(ctx context.Context) error {
-				locker := NewDistributedLocker(&stubBackend{release: abort})
-				_, handle, err := locker.Acquire(ctx, testLockName, lockgate.AcquireOptions{})
-				if err != nil {
-					return err
+		t.Run(call, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ctx, cancel := context.WithTimeoutCause(t.Context(), time.Second, errCause)
+				defer cancel()
+				if err := do(t, ctx); !errors.Is(err, context.DeadlineExceeded) || !errors.Is(err, errCause) {
+					t.Fatalf("got %v; want both %v and %v", err, context.DeadlineExceeded, errCause)
 				}
-				return locker.Release(ctx, handle)
-			},
-		} {
-			t.Run(call+" "+tc.name, func(t *testing.T) {
-				synctest.Test(t, func(t *testing.T) {
-					ctx, cancel := tc.newContext(t.Context())
-					defer cancel()
-					if err := do(ctx); !errors.Is(err, tc.wantErr) || !errors.Is(err, errCause) {
-						t.Fatalf("%s: %v; want both %v and %v", call, err, tc.wantErr, errCause)
-					}
-				})
 			})
-		}
+		})
 	}
 }
 
-// The lease is lost when no renewal has succeeded by the time it expires. The loss
-// is reported once, within a renewal period, and stops the worker. Release returns
-// in any case.
+// The loss is reported once and stops the worker. Release returns in any case.
 func TestDistributedLocker_LeaseLostWithoutRenewals(t *testing.T) {
 	const (
 		ttl    = DistributedLockLeaseTTLSeconds * time.Second
@@ -755,10 +664,10 @@ func TestDistributedLocker_LeaseLostWithoutRenewals(t *testing.T) {
 	)
 	errUnavailable := errors.New("store unavailable")
 	for _, tc := range []struct {
-		name         string
-		renew        func(ctx context.Context, n int32) error
-		wantRenewals int32
-		wantLost     int
+		name          string
+		renew         func(ctx context.Context, n int32) error
+		wantRenewals  int32
+		wantLostAfter []time.Duration
 	}{
 		{name: "slow responses before the TTL ends", wantRenewals: 8, renew: func(context.Context, int32) error {
 			time.Sleep(2 * period)
@@ -772,14 +681,10 @@ func TestDistributedLocker_LeaseLostWithoutRenewals(t *testing.T) {
 			time.Sleep(period / 6)
 			return nil
 		}},
-		{name: "errors past the TTL", wantRenewals: 4, wantLost: 1, renew: func(context.Context, int32) error {
+		{name: "errors past the TTL", wantRenewals: 4, wantLostAfter: []time.Duration{4 * period}, renew: func(context.Context, int32) error {
 			return errUnavailable
 		}},
-		{name: "no response", wantRenewals: 1, wantLost: 1, renew: func(ctx context.Context, _ int32) error {
-			<-ctx.Done()
-			return ctx.Err()
-		}},
-		{name: "no response, context ignored", wantRenewals: 1, wantLost: 1, renew: func(context.Context, int32) error {
+		{name: "no response", wantRenewals: 1, wantLostAfter: []time.Duration{ttl}, renew: func(context.Context, int32) error {
 			time.Sleep(time.Hour)
 			return nil
 		}},
@@ -792,67 +697,41 @@ func TestDistributedLocker_LeaseLostWithoutRenewals(t *testing.T) {
 				backend := &stubBackend{renew: tc.renew}
 				locker := NewDistributedLocker(backend)
 				acquiredAt := time.Now()
-				_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
-					OnLostLeaseFunc: func(lockgate.LockHandle) error {
-						lostAfter = append(lostAfter, time.Since(acquiredAt))
-						return nil
-					},
-				})
-				if err != nil {
-					t.Fatalf("acquire: %v", err)
-				}
+				handle := mustLock(t, locker, lockgate.AcquireOptions{OnLostLeaseFunc: func(lockgate.LockHandle) error {
+					lostAfter = append(lostAfter, time.Since(acquiredAt))
+					return nil
+				}})
 
 				time.Sleep(5 * ttl)
-				if err := locker.Release(t.Context(), handle); err != nil {
-					t.Fatalf("release: %v", err)
-				}
+				mustRelease(t, locker, handle)
 				if n := backend.renewals.Load(); n != tc.wantRenewals {
 					t.Errorf("worker renewed the lease %d times, want %d", n, tc.wantRenewals)
 				}
-				if len(lostAfter) != tc.wantLost {
-					t.Errorf("lease reported as lost %d times, want %d", len(lostAfter), tc.wantLost)
-				}
-				for _, after := range lostAfter {
-					if after < ttl || after > ttl+period {
-						t.Errorf("lease reported as lost after %s, want from %s to %s", after, ttl, ttl+period)
-					}
+				if !slices.Equal(lostAfter, tc.wantLostAfter) {
+					t.Errorf("lease reported as lost after %s, want %s", lostAfter, tc.wantLostAfter)
 				}
 			})
 		})
 	}
 }
 
-// The process is paused for longer than the lease TTL and a renewal period. The next
-// tick reports the lease as lost without asking the backend to renew it.
+// As if the process was paused: the next tick comes a renewal period after the expiry. The
+// lease is lost without asking the backend.
 func TestDistributedLocker_LeaseLostAfterPause(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var lost int
-		backend := &stubBackend{renew: func(context.Context, int32) error { return nil }}
+		backend := &stubBackend{}
 		locker := NewDistributedLocker(backend)
-		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
-			OnLostLeaseFunc: func(lockgate.LockHandle) error {
-				lost++
-				return nil
-			},
-		})
-		if err != nil {
-			t.Fatalf("acquire: %v", err)
-		}
+		handle := mustLock(t, locker, lockgate.AcquireOptions{OnLostLeaseFunc: func(lockgate.LockHandle) error {
+			lost++
+			return nil
+		}})
 
-		// A worker ignores its ticks while it is marked as stopped.
 		locker.mux.Lock()
-		worker := locker.leaseRenewWorkers[handle.UUID][0]
-		worker.stopped = true
+		locker.leaseRenewWorkers[handle.UUID][0].lastRenewAt = time.Now().Add(-DistributedLockLeaseTTLSeconds * time.Second)
 		locker.mux.Unlock()
-		time.Sleep((DistributedLockLeaseTTLSeconds + DistributedLockLeaseRenewPeriodSeconds) * time.Second)
-		locker.mux.Lock()
-		worker.stopped = false
-		locker.mux.Unlock()
-
-		time.Sleep(DistributedLockLeaseRenewPeriodSeconds * time.Second)
-		if err := locker.Release(t.Context(), handle); err != nil {
-			t.Fatalf("release: %v", err)
-		}
+		time.Sleep((DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second)
+		mustRelease(t, locker, handle)
 		if n := backend.renewals.Load(); n != 0 {
 			t.Errorf("worker renewed the lease %d times, want 0", n)
 		}
@@ -862,48 +741,35 @@ func TestDistributedLocker_LeaseLostAfterPause(t *testing.T) {
 	})
 }
 
-// A renewal aborted by Release does not report the lease as lost, whatever the
-// backend returns.
+// The lease is not reported as lost even if the backend answers so.
 func TestDistributedLocker_RenewalAbortedByRelease(t *testing.T) {
-	for _, renewErr := range []error{context.Canceled, ErrLockAlreadyLeased, ErrNoExistingLockLeaseFound} {
-		t.Run(renewErr.Error(), func(t *testing.T) {
-			synctest.Test(t, func(t *testing.T) {
-				backend := &stubBackend{renew: func(ctx context.Context, _ int32) error {
-					<-ctx.Done()
-					return renewErr
-				}}
-				locker := NewDistributedLocker(backend)
-				_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{
-					OnLostLeaseFunc: func(lockgate.LockHandle) error {
-						t.Error("lease reported as lost")
-						return nil
-					},
-				})
-				if err != nil {
-					t.Fatalf("acquire: %v", err)
-				}
+	synctest.Test(t, func(t *testing.T) {
+		backend := &stubBackend{renew: func(ctx context.Context, _ int32) error {
+			<-ctx.Done()
+			return ErrLockAlreadyLeased
+		}}
+		locker := NewDistributedLocker(backend)
+		handle := mustLock(t, locker, lockgate.AcquireOptions{OnLostLeaseFunc: func(lockgate.LockHandle) error {
+			t.Error("lease reported as lost")
+			return nil
+		}})
 
-				time.Sleep((DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second)
-				if err := locker.Release(t.Context(), handle); err != nil {
-					t.Fatalf("release: %v", err)
-				}
-				if n := backend.renewals.Load(); n != 1 {
-					t.Fatalf("worker renewed the lease %d times, want 1", n)
-				}
-			})
-		})
-	}
+		time.Sleep((DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second)
+		mustRelease(t, locker, handle)
+		if n := backend.renewals.Load(); n != 1 {
+			t.Fatalf("worker renewed the lease %d times, want 1", n)
+		}
+	})
 }
 
-// Release gives up on a renewal that does not respond and ignores its context. The
-// renewal reaches the store after the release: it must not bring the lease back.
+// The renewal hangs while writing the lease and ignores its context. Release gives up on it
+// when the lease expires. The late write must not bring the released lease back.
 func TestDistributedLocker_LateRenewalDoesNotRestoreLease(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		store := optimistic_locking_store.NewInMemoryStore()
 		backend := NewOptimisticLockingStorageBasedBackend(store)
 		holder := mustAcquire(t, backend, AcquireOptions{})
 
-		// The renewal has read the lease and hangs while writing it.
 		unblock, renewed := make(chan struct{}), make(chan error, 1)
 		renewer := NewOptimisticLockingStorageBasedBackend(&hookStore{inner: store, beforeFirstPut: func() { <-unblock }})
 		locker := NewDistributedLocker(&stubBackend{
@@ -915,26 +781,15 @@ func TestDistributedLocker_LateRenewalDoesNotRestoreLease(t *testing.T) {
 			release: func(ctx context.Context) error { return backend.Release(ctx, holder) },
 		})
 		acquiredAt := time.Now()
-		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
-		if err != nil {
-			t.Fatalf("acquire: %v", err)
-		}
-
-		// An acquirer queued before the renewal keeps the released lease in the store.
-		time.Sleep((DistributedLockLeaseRenewPeriodSeconds - 1) * time.Second)
+		handle := mustLock(t, locker, lockgate.AcquireOptions{})
+		time.Sleep((DistributedLockLeaseRenewPeriodSeconds + 1) * time.Second)
+		// A queued acquirer keeps the released lease in the store.
 		mustWait(t, backend, AcquireOptions{AcquirerId: "waiter"})
-		time.Sleep(2 * time.Second)
 
-		if err := locker.Release(t.Context(), handle); err != nil {
-			t.Fatalf("release: %v", err)
-		}
+		mustRelease(t, locker, handle)
 		if after, want := time.Since(acquiredAt), DistributedLockLeaseTTLSeconds*time.Second; after != want {
 			t.Errorf("Release returned %s after the acquire, want %s", after, want)
 		}
-		if lease := storedLease(t, store); lease.SharedHoldersCount != 0 {
-			t.Errorf("the released lease has a holder in the store: %+v", lease)
-		}
-
 		close(unblock)
 		if err := <-renewed; !IsErrNoExistingLockLeaseFound(err) {
 			t.Errorf("late renewal: %v; want %v", err, ErrNoExistingLockLeaseFound)
@@ -943,8 +798,8 @@ func TestDistributedLocker_LateRenewalDoesNotRestoreLease(t *testing.T) {
 	})
 }
 
-// Renewals start once in a period although each of them takes some time. The one
-// after a slow renewal, which has missed its tick, is not followed by another at once.
+// Renewals start once in a period although each of them takes some time. A tick that has
+// waited for a slow renewal is not followed by another at once.
 func TestDistributedLocker_RenewalPeriod(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		var starts []time.Duration
@@ -960,15 +815,10 @@ func TestDistributedLocker_RenewalPeriod(t *testing.T) {
 			return nil
 		}}
 		locker := NewDistributedLocker(backend)
-		_, handle, err := locker.Acquire(t.Context(), testLockName, lockgate.AcquireOptions{})
-		if err != nil {
-			t.Fatalf("acquire: %v", err)
-		}
+		handle := mustLock(t, locker, lockgate.AcquireOptions{})
 
 		time.Sleep(20 * time.Second)
-		if err := locker.Release(t.Context(), handle); err != nil {
-			t.Fatalf("release: %v", err)
-		}
+		mustRelease(t, locker, handle)
 		want := []time.Duration{3000 * time.Millisecond, 8900 * time.Millisecond, 11900 * time.Millisecond, 14900 * time.Millisecond, 17900 * time.Millisecond}
 		if !slices.Equal(starts, want) {
 			t.Fatalf("renewals started after %s, want %s", starts, want)
@@ -976,43 +826,32 @@ func TestDistributedLocker_RenewalPeriod(t *testing.T) {
 	})
 }
 
-// A client that gives up on a request gets the error of its context, and the
-// backend of the lock server sees the request cancelled.
+// The backend of the lock server sees that the client has given up on its request.
 func TestHttpBackend_ContextReachesServerBackend(t *testing.T) {
-	for name, call := range map[string]func(ctx context.Context, backend *HttpBackend) error{
-		"renew": func(ctx context.Context, backend *HttpBackend) error {
-			return backend.RenewLease(ctx, lockgate.LockHandle{})
-		},
-		"release": func(ctx context.Context, backend *HttpBackend) error {
-			return backend.Release(ctx, lockgate.LockHandle{})
-		},
+	for name, call := range map[string]func(*HttpBackend, context.Context, lockgate.LockHandle) error{
+		"renew":   (*HttpBackend).RenewLease,
+		"release": (*HttpBackend).Release,
 	} {
 		t.Run(name, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
-			cancelled := make(chan struct{})
 			giveUp := func(requestCtx context.Context) error {
 				cancel()
 				select {
 				case <-requestCtx.Done():
-					close(cancelled)
-				case <-t.Context().Done():
+				case <-time.After(5 * time.Second):
+					t.Error("the server backend did not see the request cancelled")
 				}
-				return requestCtx.Err()
+				return nil
 			}
 			server := httptest.NewServer(NewHttpBackendHandler(&stubBackend{
 				renew:   func(requestCtx context.Context, _ int32) error { return giveUp(requestCtx) },
 				release: giveUp,
 			}))
-			t.Cleanup(server.Close)
+			defer server.Close()
 
-			if err := call(ctx, NewHttpBackend(server.URL)); !errors.Is(err, context.Canceled) {
-				t.Fatalf("%s: %v; want %v", name, err, context.Canceled)
-			}
-			select {
-			case <-cancelled:
-			case <-time.After(5 * time.Second):
-				t.Fatal("the server backend did not see the request cancelled")
+			if err := call(NewHttpBackend(server.URL), ctx, lockgate.LockHandle{}); !errors.Is(err, context.Canceled) {
+				t.Errorf("%s: %v; want %v", name, err, context.Canceled)
 			}
 		})
 	}

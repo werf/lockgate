@@ -9,7 +9,6 @@ import (
 	"github.com/werf/lockgate/pkg/distributed_locker/optimistic_locking_store"
 )
 
-// WithAcquire releases the lock although its context is cancelled while the lock is held.
 func TestWithAcquire_ReleasesLockAfterCancel(t *testing.T) {
 	const lockName = "test-lock"
 	backend := distributed_locker.NewOptimisticLockingStorageBasedBackend(optimistic_locking_store.NewInMemoryStore())

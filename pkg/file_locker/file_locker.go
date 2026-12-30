@@ -30,18 +30,6 @@ func NewFileLocker(locksDir string) (*FileLocker, error) {
 	}, nil
 }
 
-func (l *FileLocker) newLock(lockHandle lockgate.LockHandle) file_lock.LockObject {
-	l.mux.Lock()
-	defer l.mux.Unlock()
-
-	if l, hasKey := l.locks[lockHandle.UUID]; hasKey {
-		return l
-	}
-
-	l.locks[lockHandle.UUID] = file_lock.NewFileLock(lockHandle.LockName, l.LocksDir)
-	return l.locks[lockHandle.UUID]
-}
-
 func (l *FileLocker) getAndRemoveLock(lockHandle lockgate.LockHandle) file_lock.LockObject {
 	l.mux.Lock()
 	defer l.mux.Unlock()
@@ -60,7 +48,7 @@ func (l *FileLocker) Acquire(ctx context.Context, lockName string, opts lockgate
 		LockName: lockName,
 	}
 
-	lock := l.newLock(lockHandle)
+	lock := file_lock.NewFileLock(lockName, l.LocksDir)
 
 	var wrappedOnWaitFunc func(doWait func() error) error
 	if opts.OnWaitFunc != nil {
@@ -69,18 +57,18 @@ func (l *FileLocker) Acquire(ctx context.Context, lockName string, opts lockgate
 		}
 	}
 
-	var acquired bool
-	var err error
 	if opts.NonBlocking {
-		acquired, err = lock.TryLock(opts.Shared)
-	} else {
-		err = lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc)
-		acquired = err == nil
+		if acquired, err := lock.TryLock(opts.Shared); !acquired {
+			return false, lockHandle, err
+		}
+	} else if err := lock.Lock(ctx, opts.Timeout, opts.Shared, wrappedOnWaitFunc); err != nil {
+		return false, lockHandle, err
 	}
-	if !acquired {
-		l.getAndRemoveLock(lockHandle)
-	}
-	return acquired, lockHandle, err
+
+	l.mux.Lock()
+	defer l.mux.Unlock()
+	l.locks[lockHandle.UUID] = lock
+	return true, lockHandle, nil
 }
 
 func (l *FileLocker) Release(_ context.Context, lockHandle lockgate.LockHandle) error {
